@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crossterm::style::{Attribute, Color, Stylize};
 use crossterm::tty::IsTty;
-use similar::TextDiff;
+use similar::{ChangeTag, DiffOp, TextDiff};
 
 use crate::model::options::{BenchStats, UiMode};
 
@@ -245,6 +245,24 @@ impl Colors {
             (Some(c), false) => text.with(c).to_string(),
             (None, true) => text.attribute(Attribute::Bold).to_string(),
             (None, false) => text.to_string(),
+        }
+    }
+
+    /// Style an inline diff token with bold + reverse video when ANSI color is active.
+    pub fn style_highlight(self, text: &str, color: TagColor) -> String {
+        if !self.enabled {
+            return text.to_string();
+        }
+        match color.to_crossterm() {
+            Some(c) => text
+                .with(c)
+                .attribute(Attribute::Bold)
+                .attribute(Attribute::Reverse)
+                .to_string(),
+            None => text
+                .attribute(Attribute::Bold)
+                .attribute(Attribute::Reverse)
+                .to_string(),
         }
     }
 }
@@ -669,11 +687,13 @@ impl Printer {
         let _ = self.diff_to(&mut io::stdout(), expected, actual, expected_name);
     }
 
-    /// Write a colorized unified diff between `expected` and `actual` to `w`.
+    /// Write a colorized diff between `expected` and `actual` to `w`.
     ///
-    /// Uses `similar::TextDiff::from_lines` with `.missing_newline_hint(false)`
-    /// to match Python `difflib.unified_diff` output (`expected_name` vs
-    /// `"actual_output"`). Emits nothing when `expected` and `actual` are identical.
+    /// In `UiMode::Plain`, uses `similar::TextDiff::from_lines` with
+    /// `.missing_newline_hint(false)` to match Python `difflib.unified_diff`
+    /// output (`expected_name` vs `"actual_output"`). In `UiMode::Modern`, renders
+    /// inline word/char highlights and visible whitespace/newline markers on mismatch.
+    /// Emits nothing when `expected` and `actual` are identical.
     pub fn diff_to(
         self,
         w: &mut impl Write,
@@ -681,6 +701,10 @@ impl Printer {
         actual: &str,
         expected_name: &str,
     ) -> io::Result<()> {
+        if self.ui_mode == UiMode::Modern {
+            return self.diff_modern_to(w, expected, actual, expected_name);
+        }
+
         let diff = TextDiff::from_lines(expected, actual);
         let mut udiff = diff.unified_diff();
         udiff
@@ -714,6 +738,258 @@ impl Printer {
             .style_text("-------------------", TagColor::Yellow, false);
         writeln!(w, "{footer}\n")
     }
+
+    /// Write an inline word/character-highlighted diff with whitespace markers for `UiMode::Modern`.
+    fn diff_modern_to(
+        self,
+        w: &mut impl Write,
+        expected: &str,
+        actual: &str,
+        expected_name: &str,
+    ) -> io::Result<()> {
+        if expected == actual {
+            return Ok(());
+        }
+        let diff = TextDiff::from_lines(expected, actual);
+        let groups = diff.grouped_ops(3);
+        if groups.is_empty() {
+            return Ok(());
+        }
+
+        let header = self
+            .colors
+            .style_text("--- Differences ---", TagColor::Yellow, false);
+        writeln!(w, "\n{header}")?;
+        writeln!(
+            w,
+            "{}",
+            self.colors
+                .style_text(&format!("--- {expected_name}"), TagColor::Gray, false)
+        )?;
+        writeln!(
+            w,
+            "{}",
+            self.colors
+                .style_text("+++ actual_output", TagColor::Gray, false)
+        )?;
+
+        let old = diff.old_slices();
+        let new = diff.new_slices();
+
+        for group in groups {
+            if let (Some(first), Some(last)) = (group.first(), group.last()) {
+                let old_start = first.old_range().start;
+                let old_end = last.old_range().end;
+                let new_start = first.new_range().start;
+                let new_end = last.new_range().end;
+                let hunk = format!(
+                    "@@ -{},{} +{},{} @@",
+                    old_start + 1,
+                    old_end.saturating_sub(old_start),
+                    new_start + 1,
+                    new_end.saturating_sub(new_start),
+                );
+                writeln!(w, "{}", self.colors.style_text(&hunk, TagColor::Cyan, false))?;
+            }
+
+            for op in group {
+                match op {
+                    DiffOp::Equal {
+                        old_index, len, ..
+                    } => {
+                        for line in &old[old_index..old_index + len] {
+                            let clean = line.strip_suffix('\n').unwrap_or(line);
+                            writeln!(
+                                w,
+                                "{}",
+                                self.colors
+                                    .style_text(&format!(" {clean}"), TagColor::Gray, false)
+                            )?;
+                        }
+                    }
+                    DiffOp::Delete {
+                        old_index,
+                        old_len,
+                        ..
+                    } => {
+                        for line in &old[old_index..old_index + old_len] {
+                            let vis = format_unpaired_line(line);
+                            writeln!(
+                                w,
+                                "{}",
+                                self.colors
+                                    .style_text(&format!("-{vis}"), TagColor::Red, false)
+                            )?;
+                        }
+                    }
+                    DiffOp::Insert {
+                        new_index,
+                        new_len,
+                        ..
+                    } => {
+                        for line in &new[new_index..new_index + new_len] {
+                            let vis = format_unpaired_line(line);
+                            writeln!(
+                                w,
+                                "{}",
+                                self.colors
+                                    .style_text(&format!("+{vis}"), TagColor::Green, false)
+                            )?;
+                        }
+                    }
+                    DiffOp::Replace {
+                        old_index,
+                        old_len,
+                        new_index,
+                        new_len,
+                    } => {
+                        let paired = old_len.min(new_len);
+                        let mut del_lines = Vec::with_capacity(old_len);
+                        let mut ins_lines = Vec::with_capacity(new_len);
+
+                        for idx in 0..paired {
+                            let (d, i) = format_inline_pair(
+                                self.colors,
+                                old[old_index + idx],
+                                new[new_index + idx],
+                            );
+                            del_lines.push(d);
+                            ins_lines.push(i);
+                        }
+                        for line in &old[old_index + paired..old_index + old_len] {
+                            let vis = format_unpaired_line(line);
+                            del_lines.push(
+                                self.colors
+                                    .style_text(&format!("-{vis}"), TagColor::Red, false),
+                            );
+                        }
+                        for line in &new[new_index + paired..new_index + new_len] {
+                            let vis = format_unpaired_line(line);
+                            ins_lines.push(
+                                self.colors
+                                    .style_text(&format!("+{vis}"), TagColor::Green, false),
+                            );
+                        }
+
+                        for d in del_lines {
+                            writeln!(w, "{d}")?;
+                        }
+                        for i in ins_lines {
+                            writeln!(w, "{i}")?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let footer = self
+            .colors
+            .style_text("-------------------", TagColor::Yellow, false);
+        writeln!(w, "{footer}\n")
+    }
+}
+
+/// Return `true` when two lines differ in whitespace or line-ending representation.
+fn differs_on_whitespace(exp: &str, act: &str) -> bool {
+    exp != act
+        && (exp.trim_end_matches([' ', '\t', '\r', '\n'])
+            == act.trim_end_matches([' ', '\t', '\r', '\n'])
+            || exp.split_whitespace().eq(act.split_whitespace())
+            || exp.ends_with('\n') != act.ends_with('\n')
+            || exp.contains('\r') != act.contains('\r'))
+}
+
+/// Render trailing spaces (`·`), tabs (`→`), `\r` (`␍`), and optional `\n` (`⏎`).
+fn visualize_line_whitespace(line: &str, show_newline: bool) -> String {
+    let has_nl = line.ends_with('\n');
+    let core = line.strip_suffix('\n').unwrap_or(line);
+
+    let trail_start = core
+        .char_indices()
+        .rev()
+        .take_while(|&(_, ch)| matches!(ch, ' ' | '\t' | '\r'))
+        .last()
+        .map_or(core.len(), |(idx, _)| idx);
+    let (prefix, suffix) = core.split_at(trail_start);
+
+    let mut out = String::with_capacity(core.len() + 8);
+    for ch in prefix.chars() {
+        match ch {
+            '\t' => out.push('→'),
+            '\r' => out.push('␍'),
+            _ => out.push(ch),
+        }
+    }
+    for ch in suffix.chars() {
+        match ch {
+            ' ' => out.push('·'),
+            '\t' => out.push('→'),
+            '\r' => out.push('␍'),
+            _ => out.push(ch),
+        }
+    }
+    if show_newline && has_nl {
+        out.push('⏎');
+    }
+    out
+}
+
+/// Strip trailing `\n`, exposing whitespace markers when an unpaired line is whitespace-only.
+fn format_unpaired_line(line: &str) -> String {
+    let core = line.strip_suffix('\n').unwrap_or(line);
+    if !core.is_empty() && core.trim_matches([' ', '\t', '\r']).is_empty() {
+        visualize_line_whitespace(line, false)
+    } else {
+        core.to_string()
+    }
+}
+
+/// Format a paired expected/actual line with inline word/character highlights.
+fn format_inline_pair(colors: Colors, exp: &str, act: &str) -> (String, String) {
+    let ws_diff = differs_on_whitespace(exp, act);
+    let show_nl = exp.ends_with('\n') != act.ends_with('\n');
+
+    let exp_vis = if ws_diff {
+        visualize_line_whitespace(exp, show_nl)
+    } else {
+        exp.strip_suffix('\n').unwrap_or(exp).to_string()
+    };
+    let act_vis = if ws_diff {
+        visualize_line_whitespace(act, show_nl)
+    } else {
+        act.strip_suffix('\n').unwrap_or(act).to_string()
+    };
+
+    let word_diff = TextDiff::from_words(&exp_vis, &act_vis);
+    let has_shared_non_ws = word_diff
+        .iter_all_changes()
+        .any(|c| c.tag() == ChangeTag::Equal && !c.value().trim().is_empty());
+
+    let inline_diff = if has_shared_non_ws {
+        word_diff
+    } else {
+        TextDiff::from_chars(&exp_vis, &act_vis)
+    };
+
+    let mut del = colors.style_text("-", TagColor::Red, false);
+    let mut ins = colors.style_text("+", TagColor::Green, false);
+
+    for change in inline_diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Equal => {
+                del.push_str(&colors.style_text(change.value(), TagColor::Red, false));
+                ins.push_str(&colors.style_text(change.value(), TagColor::Green, false));
+            }
+            ChangeTag::Delete => {
+                del.push_str(&colors.style_highlight(change.value(), TagColor::Red));
+            }
+            ChangeTag::Insert => {
+                ins.push_str(&colors.style_highlight(change.value(), TagColor::Green));
+            }
+        }
+    }
+
+    (del, ins)
 }
 
 #[cfg(test)]
@@ -868,5 +1144,54 @@ mod tests {
 
         let met = render(|buf| modern.metrics_to(buf, Some(0.25), Some(1024 * 1024)).unwrap());
         assert!(met.contains("╰  ⏱ Took 0.250s | Peak Memory: 1.00 MB"));
+    }
+
+    #[test]
+    fn test_modern_diff_highlights_inline_word_and_char_changes() {
+        let colors = Colors::new(true);
+        let modern = Printer::with_ui_mode(Verbosity::Info, colors, UiMode::Modern);
+
+        // Word-level change highlights only the differing token.
+        let word_diff = render(|buf| {
+            modern
+                .diff_to(buf, "answer is 42\n", "answer is 99\n", "1.ans")
+                .unwrap()
+        });
+        assert!(word_diff.contains("--- Differences ---"));
+        assert!(word_diff.contains(&colors.style_highlight("42", TagColor::Red)));
+        assert!(word_diff.contains(&colors.style_highlight("99", TagColor::Green)));
+
+        // Single-word char typo falls back to character-level highlight.
+        let char_diff = render(|buf| modern.diff_to(buf, "1234\n", "1244\n", "2.ans").unwrap());
+        assert!(char_diff.contains(&colors.style_highlight("3", TagColor::Red)));
+        assert!(char_diff.contains(&colors.style_highlight("4", TagColor::Green)));
+
+        // Plain mode keeps unchanged unified diff without inline highlight spans.
+        let plain = Printer::with_colors(Verbosity::Info, Colors::new(true));
+        let plain_diff = render(|buf| {
+            plain
+                .diff_to(buf, "answer is 42\n", "answer is 99\n", "1.ans")
+                .unwrap()
+        });
+        assert!(!plain_diff.contains(&colors.style_highlight("42", TagColor::Red)));
+    }
+
+    #[test]
+    fn test_modern_diff_visualizes_whitespace_and_newline_mismatch() {
+        let modern = Printer::with_ui_mode(Verbosity::Info, Colors::new(false), UiMode::Modern);
+
+        let ws_diff = render(|buf| {
+            modern
+                .diff_to(buf, "ok \n\ta\r\n", "ok\n a\n", "ws.ans")
+                .unwrap()
+        });
+        assert!(ws_diff.contains("-ok·"));
+        assert!(ws_diff.contains("+ok"));
+        assert!(ws_diff.contains("-→a␍"));
+        assert!(ws_diff.contains("+ a"));
+
+        let nl_diff = render(|buf| modern.diff_to(buf, "YES\n", "YES", "nl.ans").unwrap());
+        assert!(nl_diff.contains("-YES⏎"));
+        assert!(nl_diff.contains("+YES"));
     }
 }

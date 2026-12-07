@@ -425,6 +425,16 @@ pub struct CliArgs {
     #[arg(long = "mcp-root", value_name = "DIR", requires = "mcp")]
     pub mcp_root: Option<String>,
 
+    /// Listen on localhost for one Competitive Companion problem payload and save `1.in`/`1.ans` into `--test-dir` (default: `tests/`).
+    #[arg(
+        long = "listen",
+        value_name = "PORT",
+        num_args = 0..=1,
+        default_missing_value = "10043",
+        conflicts_with_all = ["tui", "mcp", "repl"]
+    )]
+    pub listen: Option<u16>,
+
     /// Micro-benchmark target for `N` iterations (defaults to 10 when value is omitted).
     #[arg(long = "bench", value_name = "N")]
     pub bench: Option<usize>,

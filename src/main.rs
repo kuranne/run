@@ -994,6 +994,52 @@ fn real_main() -> i32 {
         return 0;
     }
 
+    if let Some(port) = cli.listen {
+        let verbosity = Verbosity::from_cli(cli.quiet, cli.verbose);
+        let ui_mode = cli.resolve_ui_mode(Colors::is_stdout_tty());
+        let printer = Printer::init_global_with_ui(verbosity, cli.no_color || cli.json, ui_mode);
+        let emit_listen_err = |msg: &str| -> i32 {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({"ok": false, "error": msg}))
+                        .unwrap_or_default()
+                );
+            } else {
+                printer.error(msg);
+            }
+            1
+        };
+
+        if let Some(ref dir) = cli.directory {
+            let target_dir = Path::new(dir);
+            if !target_dir.is_dir() {
+                return emit_listen_err(&format!("Specified directory does not exist: {dir}"));
+            }
+            if let Err(err) = std::env::set_current_dir(target_dir) {
+                return emit_listen_err(&format!("Failed to change directory to '{dir}': {err}"));
+            }
+        }
+
+        if let Err(err) = SecurityManager::check_root(cli.unsafe_mode) {
+            return emit_listen_err(&err.to_string());
+        }
+
+        let test_dir = PathBuf::from(cli.test_dir.as_deref().unwrap_or("tests"));
+        return match run::util::listen::listen_once(port, &test_dir, cli.force, printer, cli.json) {
+            Ok(summary) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).unwrap_or_default()
+                    );
+                }
+                0
+            }
+            Err(err) => emit_listen_err(&err.to_string()),
+        };
+    }
+
     let verbosity = Verbosity::from_cli(cli.quiet, cli.verbose);
     let ui_mode = cli.resolve_ui_mode(Colors::is_stdout_tty());
     let printer = Printer::init_global_with_ui(verbosity, cli.no_color || cli.json, ui_mode);
