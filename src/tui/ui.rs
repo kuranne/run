@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragr
 use ratatui::Frame;
 
 use crate::core::BenchRunner;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::TagColor;
 use crate::util::spinner::BRAILLE_FRAMES;
 
@@ -59,12 +60,12 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, cwd_label: &st
     let spin_span = if app.running {
         let glyph = BRAILLE_FRAMES[app.tick % BRAILLE_FRAMES.len()];
         Span::styled(
-            format!(" {glyph} RUNNING "),
+            format!(" {glyph} {} ", t("tui-state-running")),
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(
-            " ◆ READY ",
+            format!(" ◆ {} ", t("tui-state-ready")),
             Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
         )
     };
@@ -118,13 +119,31 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         Color::DarkGray
     };
     let title = if app.modal == InputModal::Filter {
-        format!(" Filter: /{}▌ ", app.filter_query)
+        format!(
+            " {} ",
+            tf(
+                "tui-sidebar-filter-title",
+                &[("query", FluentValue::from(app.filter_query.as_str()))],
+            )
+        )
     } else if !app.filter_query.is_empty() {
-        format!(" Workspace (/{}) ", app.filter_query)
+        format!(
+            " {} ",
+            tf(
+                "tui-sidebar-workspace-filter",
+                &[("query", FluentValue::from(app.filter_query.as_str()))],
+            )
+        )
     } else if !app.marked_files.is_empty() {
-        format!(" Workspace ({} marked) ", app.marked_files.len())
+        format!(
+            " {} ",
+            tf(
+                "tui-sidebar-workspace-marked",
+                &[("count", FluentValue::from(app.marked_files.len().to_string()))],
+            )
+        )
     } else {
-        " Workspace ".to_string()
+        format!(" {} ", t("tui-sidebar-workspace"))
     };
     let block = Block::default()
         .title(title)
@@ -179,9 +198,12 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
 
     let tab_titles = vec![
-        Line::from("1 Output"),
-        Line::from("2 Diff"),
-        Line::from(format!("3 Tests ({})", app.test_cases.len())),
+        Line::from(t("tui-tab-output")),
+        Line::from(t("tui-tab-diff")),
+        Line::from(tf(
+            "tui-tab-tests",
+            &[("count", FluentValue::from(app.test_cases.len().to_string()))],
+        )),
     ];
     let selected_tab = match app.tab {
         MainTab::Output => 0,
@@ -217,15 +239,25 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             };
 
             if let (Some(b_area), Some(stats)) = (bench_area, app.last_bench.as_ref()) {
+                let min_s = BenchRunner::format_duration(stats.min_secs);
+                let med_s = BenchRunner::format_duration(stats.median_secs);
+                let mean_s = BenchRunner::format_duration(stats.mean_secs);
+                let p95_s = BenchRunner::format_duration(stats.p95_secs);
+                let max_s = BenchRunner::format_duration(stats.max_secs);
                 let title = format!(
-                    " Bench ({} runs, {} warmup) · min {} · med {} · mean {} · p95 {} · max {} ",
-                    stats.runs,
-                    stats.warmup,
-                    BenchRunner::format_duration(stats.min_secs),
-                    BenchRunner::format_duration(stats.median_secs),
-                    BenchRunner::format_duration(stats.mean_secs),
-                    BenchRunner::format_duration(stats.p95_secs),
-                    BenchRunner::format_duration(stats.max_secs),
+                    " {} ",
+                    tf(
+                        "tui-bench-title",
+                        &[
+                            ("runs", FluentValue::from(stats.runs.to_string())),
+                            ("warmup", FluentValue::from(stats.warmup.to_string())),
+                            ("min", FluentValue::from(min_s.as_str())),
+                            ("med", FluentValue::from(med_s.as_str())),
+                            ("mean", FluentValue::from(mean_s.as_str())),
+                            ("p95", FluentValue::from(p95_s.as_str())),
+                            ("max", FluentValue::from(max_s.as_str())),
+                        ],
+                    )
                 );
                 let data: Vec<u64> = stats
                     .samples_secs
@@ -266,7 +298,7 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             }
             if lines.is_empty() && app.last_bench.is_none() {
                 lines.push(Line::from(Span::styled(
-                    "Press 'r' to run or 'b' to benchmark the selected target.",
+                    t("tui-empty-output"),
                     Style::default().fg(Color::DarkGray),
                 )));
             }
@@ -279,7 +311,7 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         MainTab::Diff => {
             let lines: Vec<Line<'_>> = if app.diff_lines.is_empty() {
                 vec![Line::from(Span::styled(
-                    "No --expect diff recorded.",
+                    t("tui-empty-diff"),
                     Style::default().fg(Color::DarkGray),
                 ))]
             } else {
@@ -308,7 +340,7 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let mut lines: Vec<Line<'_>> = Vec::new();
             if app.test_cases.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "No batch test cases yet. Run with --test-dir <dir>.",
+                    t("tui-empty-tests"),
                     Style::default().fg(Color::DarkGray),
                 )));
             } else {
@@ -325,9 +357,9 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                         .map(|s| format!(" ({:.0}ms)", s * 1000.0))
                         .unwrap_or_default();
                     let hint = if tc.expanded {
-                        " [Ctrl+O collapse]"
+                        format!(" {}", t("tui-test-collapse-hint"))
                     } else {
-                        " [Ctrl+O expand]"
+                        format!(" {}", t("tui-test-expand-hint"))
                     };
                     let row_style = if is_sel {
                         Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD)
@@ -343,7 +375,7 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
                     if tc.expanded {
                         lines.push(Line::from(Span::styled(
-                            "  │ Expected:",
+                            format!("  │ {}", t("tui-test-expected")),
                             Style::default().fg(Color::Yellow),
                         )));
                         for exp_line in tc.expected_output.lines() {
@@ -353,7 +385,7 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                             )));
                         }
                         lines.push(Line::from(Span::styled(
-                            "  │ Actual:",
+                            format!("  │ {}", t("tui-test-actual")),
                             Style::default().fg(Color::Yellow),
                         )));
                         for act_line in tc.actual_output.lines() {
@@ -388,7 +420,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let line = Line::from(vec![
         Span::styled(format!("{time_str}{mem_str}"), Style::default().fg(Color::Yellow)),
         Span::styled(
-            "Space Multi · r Run · b Bench · a Args · / Filter · i Stdin · d TestDir · w Watch · p Preset · q Quit",
+            t("tui-footer-keys"),
             Style::default().fg(Color::DarkGray),
         ),
     ]);
@@ -420,12 +452,12 @@ fn render_stdin_modal(frame: &mut Frame<'_>, app: &TuiApp) {
     let popup = centered_rect(64, 50, frame.area());
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(" Stdin Editor (Esc / Ctrl+S save · Ctrl+X clear) ")
+        .title(format!(" {} ", t("tui-modal-stdin-title")))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan));
     let display = if app.stdin_buffer.is_empty() {
-        "Type stdin lines here...▌".to_string()
+        t("tui-modal-stdin-placeholder")
     } else {
         format!("{}▌", app.stdin_buffer)
     };
@@ -440,12 +472,12 @@ fn render_test_dir_modal(frame: &mut Frame<'_>, app: &TuiApp) {
     let popup = centered_rect(50, 50, frame.area());
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(" Select --test-dir (Enter select · Esc cancel) ")
+        .title(format!(" {} ", t("tui-modal-test-dir-title")))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan));
 
-    let mut rows = vec!["[None / Disable --test-dir]".to_string()];
+    let mut rows = vec![t("tui-modal-test-dir-none")];
     rows.extend(app.test_dir_candidates.iter().cloned());
 
     let items: Vec<ListItem<'_>> = rows
@@ -471,15 +503,18 @@ fn render_args_limits_modal(frame: &mut Frame<'_>, app: &TuiApp) {
     let popup = centered_rect(55, 38, frame.area());
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(" Runtime Args & Limits (Tab switch · Enter/Esc save) ")
+        .title(format!(" {} ", t("tui-modal-args-title")))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan));
 
+    let args_lbl = t("tui-field-runtime-args");
+    let timeout_lbl = format!("{:<12}", t("tui-field-timeout"));
+    let mem_lbl = format!("{:<12}", t("tui-field-mem-limit"));
     let fields = [
-        ("Runtime Args", &app.args_input),
-        ("Timeout (s) ", &app.timeout_input),
-        ("Mem Limit   ", &app.mem_limit_input),
+        (args_lbl.as_str(), &app.args_input),
+        (timeout_lbl.as_str(), &app.timeout_input),
+        (mem_lbl.as_str(), &app.mem_limit_input),
     ];
     let lines: Vec<Line<'_>> = fields
         .iter()

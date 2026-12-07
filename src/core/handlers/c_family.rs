@@ -20,9 +20,10 @@ use crate::core::registry::{
     dotted_ext_lower, normalize_leading_dash, ExecutionContext, LanguageHandler,
 };
 use crate::core::handlers::script_handler::ScriptHandler;
+use crate::model::error::RunError;
 use crate::util::config::Config;
 use crate::util::env::PackageMetadata;
-use crate::model::error::RunError;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::TagColor;
 
 /// Maximum bytes read per source file when scanning for `main()` (10 MiB, matching `dev:cpm.py`).
@@ -336,11 +337,8 @@ impl LanguageHandler for CFamilyHandler {
             .cloned()
             .collect();
 
-        let main_source = CPM::get_main_file(&sources).ok_or_else(|| {
-            RunError::execution(
-                "Could not find a 'main' function in any of the provided C/C++ files.",
-            )
-        })?;
+        let main_source = CPM::get_main_file(&sources)
+            .ok_or_else(|| RunError::execution(t("core-c-no-main")))?;
 
         let ext = dotted_ext_lower(&main_source);
         let lang = if ext == ".c" { "c" } else { "cpp" };
@@ -377,10 +375,12 @@ impl LanguageHandler for CFamilyHandler {
             })
             .max(1);
 
-        ctx.printer.info(&format!(
-            "Compiling {} files using {} threads...",
-            sources.len(),
-            max_workers
+        ctx.printer.info(&tf(
+            "core-c-compiling-threads",
+            &[
+                ("count", FluentValue::from(sources.len().to_string())),
+                ("threads", FluentValue::from(max_workers.to_string())),
+            ],
         ));
 
         let worker_count = max_workers.min(sources.len()).max(1);
@@ -423,7 +423,7 @@ impl LanguageHandler for CFamilyHandler {
         }
 
         if failed {
-            return Err(RunError::execution("Build failed during compilation phase."));
+            return Err(RunError::execution(t("core-c-build-failed")));
         }
 
         let out_name = ctx.get_executable_path(&main_source)?;

@@ -10,8 +10,9 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
-use crate::util::env::{PackageMetadata, is_dangerous_env_var as env_is_dangerous};
 use crate::model::error::RunError;
+use crate::util::env::{PackageMetadata, is_dangerous_env_var as env_is_dangerous};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::Printer;
 
 /// Enforces privilege restrictions, environment sanitization, and compiler flag filtering.
@@ -32,14 +33,11 @@ impl SecurityManager {
     /// Pure privilege check helper allowing unit tests to verify root blocking without UID 0.
     pub fn check_root_with_status(is_root: bool, allow_root: bool) -> Result<(), RunError> {
         if is_root {
-            let msg = "Running as root/administrator is dangerous for compiling/running arbitrary code.";
             if allow_root {
-                Printer::global().warning(&format!("{msg} Proceeding due to override."));
+                Printer::global().warning(&t("err-sec-root-override"));
             } else {
-                Printer::global().error(msg);
-                return Err(RunError::config(
-                    "Execution as root is blocked. Use --unsafe to override.",
-                ));
+                Printer::global().error(&t("err-sec-root-warning"));
+                return Err(RunError::config(t("err-sec-root-blocked")));
             }
         }
         Ok(())
@@ -114,8 +112,9 @@ impl SecurityManager {
                 if !Self::is_dangerous_env_var(k) {
                     env.insert(k.clone(), v.clone());
                 } else {
-                    Printer::global().warning(&format!(
-                        "Rejected dangerous custom environment variable: {k}"
+                    Printer::global().warning(&tf(
+                        "err-sec-dangerous-env",
+                        &[("key", FluentValue::from(k.as_str()))],
                     ));
                 }
             }
@@ -134,26 +133,38 @@ impl SecurityManager {
         for (idx, flag) in flags.iter().enumerate() {
             for pattern in &sec.suspicious_flag_substrings {
                 if flag.contains(pattern.as_str()) {
-                    Printer::global().warning(&format!("Suspicious flag detected: {flag}"));
+                    Printer::global().warning(&tf(
+                        "err-sec-suspicious-flag",
+                        &[("flag", FluentValue::from(flag.as_str()))],
+                    ));
                     return false;
                 }
             }
             if sec.suspicious_flag_exact.iter().any(|exact| exact == flag) {
-                Printer::global().warning(&format!("Suspicious flag detected: {flag}"));
+                Printer::global().warning(&tf(
+                    "err-sec-suspicious-flag",
+                    &[("flag", FluentValue::from(flag.as_str()))],
+                ));
                 return false;
             }
             if flag == "-x"
                 && let Some(next_flag) = flags.get(idx + 1)
                 && next_flag.starts_with("assembler")
             {
-                Printer::global().warning(&format!("Suspicious flag detected: -x {next_flag}"));
+                Printer::global().warning(&tf(
+                    "err-sec-suspicious-flag",
+                    &[("flag", FluentValue::from(format!("-x {next_flag}")))],
+                ));
                 return false;
             }
             if flag == "-C"
                 && let Some(next_flag) = flags.get(idx + 1)
                 && (next_flag.starts_with("linker=") || next_flag.starts_with("link-arg="))
             {
-                Printer::global().warning(&format!("Suspicious flag detected: -C {next_flag}"));
+                Printer::global().warning(&tf(
+                    "err-sec-suspicious-flag",
+                    &[("flag", FluentValue::from(format!("-C {next_flag}")))],
+                ));
                 return false;
             }
         }

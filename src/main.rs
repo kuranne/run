@@ -33,6 +33,7 @@ use run::util::env::{load_dotenv, PackageMetadata};
 use run::model::error::RunError;
 use run::model::options::UiMode;
 use run::model::report::JsonReport;
+use run::util::i18n::{self, t, tf, FluentValue};
 use run::util::init_config::ConfigInitializer;
 use run::util::output::{set_tui_sink, Colors, Printer, TagColor, UiEvent, Verbosity};
 use run::model::sandbox::SandboxEnv;
@@ -418,15 +419,19 @@ fn run_once(
             };
         }
     };
+    i18n::apply_config_locale(cli.locale.as_deref(), config.core.locale.as_deref(), printer, cli.json);
 
     if cli.clean_cache {
         match CacheManager::new(cwd) {
             Ok(cache) => {
                 cache.clear();
-                printer.action("CLEAN", "Build cache cleared successfully.", TagColor::Green);
+                printer.action("CLEAN", &t("cli-cache-cleared"), TagColor::Green);
             }
             Err(err) => {
-                printer.error(&format!("Failed to clean cache: {err}"));
+                printer.error(&tf(
+                    "cli-cache-clean-failed",
+                    &[("err", FluentValue::from(err.to_string()))],
+                ));
                 return RunOutcome {
                     exit_code: 1,
                     watch_files: Vec::new(),
@@ -453,8 +458,13 @@ fn run_once(
                     let pruned = cache.prune(max_age, max_mb);
                     printer.action(
                         "CLEAN",
-                        &format!(
-                            "Pruned {pruned} cache entry(s) (max_age_days={max_age}, max_size_mb={max_mb})."
+                        &tf(
+                            "cli-cache-pruned",
+                            &[
+                                ("pruned", FluentValue::from(pruned.to_string())),
+                                ("max_age", FluentValue::from(max_age.to_string())),
+                                ("max_mb", FluentValue::from(max_mb.to_string())),
+                            ],
                         ),
                         TagColor::Green,
                     );
@@ -466,16 +476,22 @@ fn run_once(
                         .oldest_age_secs
                         .map(|s| format!("{:.1}h", s as f64 / 3600.0))
                         .unwrap_or_else(|| "n/a".to_string());
-                    printer.info(&format!(
-                        "Cache bucket: {} | entries: {} | size: {:.1} KB | oldest: {age_str}",
-                        stats.bucket_dir.display(),
-                        stats.entry_count,
-                        kb
+                    printer.info(&tf(
+                        "cli-cache-stats",
+                        &[
+                            ("bucket", FluentValue::from(stats.bucket_dir.display().to_string())),
+                            ("entries", FluentValue::from(stats.entry_count.to_string())),
+                            ("kb", FluentValue::from(format!("{kb:.1}"))),
+                            ("age", FluentValue::from(age_str)),
+                        ],
                     ));
                 }
             }
             Err(err) => {
-                printer.error(&format!("Failed to inspect cache: {err}"));
+                printer.error(&tf(
+                    "cli-cache-inspect-failed",
+                    &[("err", FluentValue::from(err.to_string()))],
+                ));
                 return RunOutcome {
                     exit_code: 1,
                     watch_files: Vec::new(),
@@ -629,7 +645,10 @@ fn run_once(
         } else if let Some(found) = SystemSandboxEnv.which(&prog) {
             found
         } else {
-            printer.error(&format!("Command not found: {prog}"));
+            printer.error(&tf(
+                "cli-cmd-not-found",
+                &[("prog", FluentValue::from(prog.as_str()))],
+            ));
             return RunOutcome {
                 exit_code: 1,
                 watch_files: Vec::new(),
@@ -723,7 +742,7 @@ fn run_once(
     // 2. No files provided: handle --test-dir error, -L/--all, ProjectRunner, or interactive prompt.
     if cli.files.is_empty() && cli.all.is_none() {
         if cli.test_dir.is_some() {
-            printer.error("A source file must be specified with --test-dir");
+            printer.error(&t("cli-test-dir-missing-source"));
             return RunOutcome {
                 exit_code: 1,
                 watch_files: Vec::new(),
@@ -769,7 +788,7 @@ fn run_once(
         }
 
         if cli.json {
-            printer.error("No target file specified.");
+            printer.error(&t("cli-no-target-file"));
             return RunOutcome {
                 exit_code: 1,
                 watch_files: Vec::new(),
@@ -818,14 +837,17 @@ fn run_once(
     if cli.files.is_empty() && cli.all.is_some() {
         let discovered = runner.find_source_files(cwd, max_depth);
         if discovered.is_empty() {
-            printer.warning("No supported source files found via -L auto-search");
+            printer.warning(&t("cli-no-supported-sources-L"));
             return RunOutcome {
                 exit_code: 1,
                 watch_files: Vec::new(),
                 captured_stdin,
             };
         }
-        printer.info(&format!("Auto-found {} source file(s).", discovered.len()));
+        printer.info(&tf(
+            "cli-auto-found-sources",
+            &[("count", FluentValue::from(discovered.len().to_string()))],
+        ));
         target_files = discovered;
     } else if !cli.multi
         && cli.files.len() > 1
@@ -846,7 +868,10 @@ fn run_once(
                 discovered_by_walk = true;
                 let discovered = runner.find_source_files(&p, max_depth);
                 if discovered.is_empty() {
-                    printer.warning(&format!("No source files found in {}", p.display()));
+                    printer.warning(&tf(
+                        "cli-no-sources-in-dir",
+                        &[("dir", FluentValue::from(p.display().to_string()))],
+                    ));
                 } else {
                     target_files.extend(discovered);
                 }
@@ -857,7 +882,7 @@ fn run_once(
     }
 
     if target_files.is_empty() {
-        printer.warning("No runnable source files found.");
+        printer.warning(&t("cli-no-runnable-sources"));
         return RunOutcome {
             exit_code: 0,
             watch_files: Vec::new(),
@@ -892,13 +917,21 @@ fn run_once(
     } else if let Some(ref cmp_target) = cli.compare {
         let cmp_files = vec![PathBuf::from(cmp_target)];
         if let Some(ref td_str) = cli.test_dir {
-            printer.info(&format!(
-                "Comparing {} vs {cmp_target} on {}",
-                target_files
-                    .first()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                td_str
+            printer.info(&tf(
+                "cli-comparing-targets",
+                &[
+                    (
+                        "target",
+                        FluentValue::from(
+                            target_files
+                                .first()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                        ),
+                    ),
+                    ("compare", FluentValue::from(cmp_target.as_str())),
+                    ("test_dir", FluentValue::from(td_str.as_str())),
+                ],
             ));
             let ok_a = TestcasesRunner::run_tests(
                 &mut runner,
@@ -988,16 +1021,22 @@ fn real_main() -> i32 {
 
     if cli.mcp {
         if let Err(err) = run::mcp::run_mcp_server(cli.mcp_root.as_deref()) {
-            eprintln!("MCP server error: {err}");
+            eprintln!(
+                "{}",
+                tf("cli-mcp-error", &[("err", FluentValue::from(err.to_string()))])
+            );
             return 1;
         }
         return 0;
     }
 
+    let locale_resolution = i18n::init(cli.locale.as_deref(), None);
+
     if let Some(port) = cli.listen {
         let verbosity = Verbosity::from_cli(cli.quiet, cli.verbose);
         let ui_mode = cli.resolve_ui_mode(Colors::is_stdout_tty());
         let printer = Printer::init_global_with_ui(verbosity, cli.no_color || cli.json, ui_mode);
+        i18n::warn_if_unsupported(&locale_resolution, printer, cli.json);
         let emit_listen_err = |msg: &str| -> i32 {
             if cli.json {
                 println!(
@@ -1014,10 +1053,19 @@ fn real_main() -> i32 {
         if let Some(ref dir) = cli.directory {
             let target_dir = Path::new(dir);
             if !target_dir.is_dir() {
-                return emit_listen_err(&format!("Specified directory does not exist: {dir}"));
+                return emit_listen_err(&tf(
+                    "cli-dir-missing",
+                    &[("dir", FluentValue::from(dir.as_str()))],
+                ));
             }
             if let Err(err) = std::env::set_current_dir(target_dir) {
-                return emit_listen_err(&format!("Failed to change directory to '{dir}': {err}"));
+                return emit_listen_err(&tf(
+                    "cli-dir-change-failed",
+                    &[
+                        ("dir", FluentValue::from(dir.as_str())),
+                        ("err", FluentValue::from(err.to_string())),
+                    ],
+                ));
             }
         }
 
@@ -1043,6 +1091,7 @@ fn real_main() -> i32 {
     let verbosity = Verbosity::from_cli(cli.quiet, cli.verbose);
     let ui_mode = cli.resolve_ui_mode(Colors::is_stdout_tty());
     let printer = Printer::init_global_with_ui(verbosity, cli.no_color || cli.json, ui_mode);
+    i18n::warn_if_unsupported(&locale_resolution, printer, cli.json);
 
     let json_rx = if cli.json {
         let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
@@ -1098,7 +1147,10 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
             return 0;
         }
         let Some(script) = CompletionGenerator::generate(shell) else {
-            printer.error(&format!("Unsupported shell for completion: {shell}"));
+            printer.error(&tf(
+                "cli-unsupported-completion-shell",
+                &[("shell", FluentValue::from(shell.as_str()))],
+            ));
             return 1;
         };
         println!("{script}");
@@ -1106,17 +1158,26 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
     }
 
     if verbosity >= Verbosity::Verbose {
-        printer.debug("Debug logging enabled");
+        printer.debug(&t("cli-debug-enabled"));
     }
 
     if let Some(ref dir) = cli.directory {
         let target_dir = Path::new(dir);
         if !target_dir.is_dir() {
-            printer.error(&format!("Specified directory does not exist: {dir}"));
+            printer.error(&tf(
+                "cli-dir-missing",
+                &[("dir", FluentValue::from(dir.as_str()))],
+            ));
             return 1;
         }
         if let Err(err) = std::env::set_current_dir(target_dir) {
-            printer.error(&format!("Failed to change directory to '{dir}': {err}"));
+            printer.error(&tf(
+                "cli-dir-change-failed",
+                &[
+                    ("dir", FluentValue::from(dir.as_str())),
+                    ("err", FluentValue::from(err.to_string())),
+                ],
+            ));
             return 1;
         }
     }
@@ -1145,6 +1206,7 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
                 return 1;
             }
         };
+        i18n::apply_config_locale(cli.locale.as_deref(), config.core.locale.as_deref(), printer, cli.json);
         return TaskRunner::list_tasks(&config, &printer);
     }
 
@@ -1162,6 +1224,7 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
                 return 1;
             }
         };
+        i18n::apply_config_locale(cli.locale.as_deref(), config.core.locale.as_deref(), printer, cli.json);
         return match run::tui::run_tui(cli, config, &cwd) {
             Ok(code) => code,
             Err(err) => {
@@ -1185,9 +1248,7 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
         return outcome.exit_code;
     }
 
-    printer.info(
-        "Watch mode enabled. Watching for changes... (Press Ctrl+C to exit, 'c' or Enter to re-run)",
-    );
+    printer.info(&t("cli-watch-enabled"));
     let _ = io::stdout().flush();
 
     let initial_stdin = read_piped_stdin_once(cli);
@@ -1242,7 +1303,7 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
 
         if trigger_rerun {
             printer.separator();
-            printer.info("Change detected, Restarting...");
+            printer.info(&t("cli-watch-restart"));
             let _ = io::stdout().flush();
             let cached = outcome.captured_stdin.as_ref();
             outcome = run_once(cli, printer, &cwd, cached);
@@ -1250,7 +1311,7 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
         }
     }
 
-    printer.info("Watch mode stopped.");
+    printer.info(&t("cli-watch-stopped"));
     0
 }
 

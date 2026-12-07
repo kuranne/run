@@ -14,6 +14,7 @@ use crossterm::tty::IsTty;
 use similar::{ChangeTag, DiffOp, TextDiff};
 
 use crate::model::options::{BenchStats, UiMode};
+use crate::util::i18n::{t, tf, FluentValue};
 
 /// Global verbosity level stored atomically for [`Printer::global()`].
 static GLOBAL_VERBOSITY: AtomicU8 = AtomicU8::new(Verbosity::Info as u8);
@@ -598,17 +599,26 @@ impl Printer {
     ) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(secs) = seconds {
-            parts.push(format!("Took {secs:.3}s"));
+            let secs_str = format!("{secs:.3}");
+            parts.push(tf("cli-metrics-took", &[("secs", FluentValue::from(secs_str.as_str()))]));
         }
         if let Some(bytes) = memory_bytes
             && bytes > 0
         {
             let mb = bytes as f64 / (1024.0 * 1024.0);
             if mb >= 1.0 {
-                parts.push(format!("Peak Memory: {mb:.2} MB"));
+                let mb_str = format!("{mb:.2}");
+                parts.push(tf(
+                    "cli-metrics-peak-memory-mb",
+                    &[("mb", FluentValue::from(mb_str.as_str()))],
+                ));
             } else {
                 let kb = bytes as f64 / 1024.0;
-                parts.push(format!("Peak Memory: {kb:.1} KB"));
+                let kb_str = format!("{kb:.1}");
+                parts.push(tf(
+                    "cli-metrics-peak-memory-kb",
+                    &[("kb", FluentValue::from(kb_str.as_str()))],
+                ));
             }
         }
         if parts.is_empty() {
@@ -705,10 +715,11 @@ impl Printer {
             return self.diff_modern_to(w, expected, actual, expected_name);
         }
 
+        let actual_label = t("cli-diff-actual-label");
         let diff = TextDiff::from_lines(expected, actual);
         let mut udiff = diff.unified_diff();
         udiff
-            .header(expected_name, "actual_output")
+            .header(expected_name, &actual_label)
             .missing_newline_hint(false);
         let rendered = udiff.to_string();
         if rendered.is_empty() {
@@ -717,7 +728,7 @@ impl Printer {
 
         let header = self
             .colors
-            .style_text("--- Differences ---", TagColor::Yellow, false);
+            .style_text(&t("cli-diff-header"), TagColor::Yellow, false);
         writeln!(w, "\n{header}")?;
 
         for line in rendered.lines() {
@@ -758,7 +769,7 @@ impl Printer {
 
         let header = self
             .colors
-            .style_text("--- Differences ---", TagColor::Yellow, false);
+            .style_text(&t("cli-diff-header"), TagColor::Yellow, false);
         writeln!(w, "\n{header}")?;
         writeln!(
             w,
@@ -769,8 +780,11 @@ impl Printer {
         writeln!(
             w,
             "{}",
-            self.colors
-                .style_text("+++ actual_output", TagColor::Gray, false)
+            self.colors.style_text(
+                &format!("+++ {}", t("cli-diff-actual-label")),
+                TagColor::Gray,
+                false
+            )
         )?;
 
         let old = diff.old_slices();

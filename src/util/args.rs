@@ -479,6 +479,10 @@ pub struct CliArgs {
     #[arg(long = "lang", value_name = "LANG")]
     pub lang: Option<String>,
 
+    /// Override UI message locale (e.g. `en`; overrides `RUN_LOCALE`, `Run.toml`, and `LANG`).
+    #[arg(long = "locale", value_name = "CODE")]
+    pub locale: Option<String>,
+
     /// Start an interactive compile-and-eval REPL for `<LANG>` (`c`, `cpp`, `rs`, `py`, `go`, `js`, `sh`).
     #[arg(long = "repl", value_name = "LANG", conflicts_with_all = ["json", "tui", "mcp"])]
     pub repl: Option<String>,

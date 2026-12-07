@@ -16,6 +16,7 @@ use crate::model::error::RunError;
 use crate::util::cache::CacheManager;
 use crate::util::config::{Config, ProjectConfig, TaskConfig, TaskTable};
 use crate::util::glob::{compile_glob, find_matching_manifests, has_glob_wildcard};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{Printer, TagColor, UiEvent, emit_tui_event};
 use crate::util::substitutions::{VariableSubstitutor, shell_quote};
 
@@ -84,8 +85,9 @@ pub fn split_compound_command(cmd_str: &str) -> Result<Vec<Vec<String>>, RunErro
     }
 
     if in_single || in_double {
-        return Err(RunError::config(format!(
-            "Invalid quoting in compound command: {cmd_str}"
+        return Err(RunError::config(tf(
+            "core-proj-quoting-compound",
+            &[("cmd", FluentValue::from(cmd_str))],
         )));
     }
     if !current.trim().is_empty() {
@@ -98,7 +100,10 @@ pub fn split_compound_command(cmd_str: &str) -> Result<Vec<Vec<String>>, RunErro
             continue;
         }
         let tokens = shlex::split(&clause).ok_or_else(|| {
-            RunError::config(format!("Invalid quoting in command clause: {clause}"))
+            RunError::config(tf(
+                "core-proj-quoting-clause",
+                &[("clause", FluentValue::from(clause.as_str()))],
+            ))
         })?;
         if !tokens.is_empty() {
             subcommands.push(tokens);
@@ -149,7 +154,7 @@ impl TaskRunner {
     pub fn list_tasks(config: &Config, printer: &Printer) -> i32 {
         let tasks = config.get_tasks();
         if tasks.is_empty() {
-            printer.info("No tasks defined in Run.toml.");
+            printer.info(&t("core-proj-no-tasks"));
             return 0;
         }
         for (name, task_cfg) in tasks {
@@ -239,8 +244,9 @@ impl TaskRunner {
             return Ok(true);
         }
         if !visiting.insert(name.to_string()) {
-            return Err(RunError::config(format!(
-                "Cyclic task dependency detected involving '{name}'."
+            return Err(RunError::config(tf(
+                "core-proj-cycle",
+                &[("name", FluentValue::from(name))],
             )));
         }
 
@@ -263,7 +269,12 @@ impl TaskRunner {
         let task_info = config
             .get_tasks()
             .get(name)
-            .ok_or_else(|| RunError::config(format!("Task '{name}' not found in Run.toml.")))?;
+            .ok_or_else(|| {
+                RunError::config(tf(
+                    "core-proj-task-missing",
+                    &[("name", FluentValue::from(name))],
+                ))
+            })?;
 
         let out_dir = runner.options.out_dir.as_deref();
         let mut var_ctx = VariableSubstitutor::build_file_context(None, None, out_dir);
@@ -274,8 +285,9 @@ impl TaskRunner {
         match task_info {
             TaskConfig::Simple(cmd) => {
                 if cmd.trim().is_empty() {
-                    return Err(RunError::config(format!(
-                        "Task '{name}' must define a non-empty command string."
+                    return Err(RunError::config(tf(
+                        "core-proj-task-empty-cmd",
+                        &[("name", FluentValue::from(name))],
                     )));
                 }
                 let append_extra = populate_arg_vars(&mut var_ctx, &[], extra_args, &[cmd.as_str()], name)?;
@@ -292,7 +304,10 @@ impl TaskRunner {
                     if !table.silent {
                         runner.printer.status(
                             "SKIP",
-                            &format!("Task '{name}' skipped on current platform."),
+                            &tf(
+                                "core-proj-task-skip-os",
+                                &[("name", FluentValue::from(name))],
+                            ),
                             TagColor::Yellow,
                         );
                     }
@@ -319,8 +334,9 @@ impl TaskRunner {
                     // Check for cycles with visiting set first.
                     for dep in &pending_deps {
                         if visiting.contains(dep.as_str()) {
-                            return Err(RunError::config(format!(
-                                "Cyclic task dependency detected involving '{dep}'."
+                            return Err(RunError::config(tf(
+                                "core-proj-cycle",
+                                &[("name", FluentValue::from(dep.as_str()))],
                             )));
                         }
                     }
@@ -355,7 +371,7 @@ impl TaskRunner {
                             .map(|h| {
                                 h.join().unwrap_or_else(|_| {
                                     (
-                                        Err(RunError::execution("Parallel task worker panicked")),
+                                        Err(RunError::execution(t("core-proj-parallel-panic"))),
                                         String::new(),
                                     )
                                 })
@@ -385,8 +401,9 @@ impl TaskRunner {
 
                 let raw_cmds = table.commands();
                 if raw_cmds.is_empty() && table.deps.is_empty() {
-                    return Err(RunError::config(format!(
-                        "Task '{name}' must define 'cmd', 'cmds', 'command', or 'deps'."
+                    return Err(RunError::config(tf(
+                        "core-proj-task-missing-keys",
+                        &[("name", FluentValue::from(name))],
                     )));
                 }
                 if raw_cmds.is_empty() {
@@ -406,9 +423,12 @@ impl TaskRunner {
                     let p = PathBuf::from(&expanded);
                     let abs = if p.is_absolute() { p } else { orig_cwd.join(p) };
                     if !abs.is_dir() {
-                        return Err(RunError::config(format!(
-                            "Task '{name}' directory does not exist: {}",
-                            abs.display()
+                        return Err(RunError::config(tf(
+                            "core-proj-task-dir-missing",
+                            &[
+                                ("name", FluentValue::from(name)),
+                                ("path", FluentValue::from(abs.display().to_string())),
+                            ],
                         )));
                     }
                     abs
@@ -420,7 +440,10 @@ impl TaskRunner {
                     let fp = compute_task_fingerprint(name, table, &var_ctx, &resolved_cmds, &task_cwd)?;
                     if fp.up_to_date {
                         if !table.silent {
-                            runner.printer.info(&format!("Task '{name}' is up to date."));
+                            runner.printer.info(&tf(
+                                "core-proj-task-up-to-date",
+                                &[("name", FluentValue::from(name))],
+                            ));
                         }
                         return Ok(true);
                     }
@@ -468,8 +491,9 @@ impl TaskRunner {
                         Ok(true) => {}
                         Ok(false) => {
                             if table.ignore_error {
-                                runner.printer.warning(&format!(
-                                    "Task '{name}' command failed (ignored via ignore_error)."
+                                runner.printer.warning(&tf(
+                                    "core-proj-task-ignored",
+                                    &[("name", FluentValue::from(name))],
                                 ));
                             } else {
                                 all_ok = false;
@@ -478,8 +502,12 @@ impl TaskRunner {
                         }
                         Err(err) => {
                             if table.ignore_error {
-                                runner.printer.warning(&format!(
-                                    "Task '{name}' command failed ({err}) (ignored via ignore_error)."
+                                runner.printer.warning(&tf(
+                                    "core-proj-task-ignored-err",
+                                    &[
+                                        ("name", FluentValue::from(name)),
+                                        ("err", FluentValue::from(err.to_string())),
+                                    ],
                                 ));
                             } else {
                                 if switched_cwd {
@@ -532,9 +560,13 @@ fn populate_arg_vars(
 
     for (idx, param_name) in params.iter().enumerate() {
         let Some(val) = extra_args.get(idx) else {
-            return Err(RunError::config(format!(
-                "Task '{task_name}' missing required parameter '{param_name}' (position {}).",
-                idx + 1
+            return Err(RunError::config(tf(
+                "core-proj-task-missing-param",
+                &[
+                    ("task", FluentValue::from(task_name)),
+                    ("param", FluentValue::from(param_name.as_str())),
+                    ("pos", FluentValue::from((idx + 1).to_string())),
+                ],
             )));
         };
         var_ctx.insert(param_name.clone(), val.clone());
@@ -810,8 +842,9 @@ impl ProjectRunner {
                 combined.extend(run_args.iter().cloned());
                 run_step(&cmd, &combined, runner, false)
             }
-            _ => Err(RunError::config(format!(
-                "Project '{proj_name}' must define 'command' or both 'build' and 'run'."
+            _ => Err(RunError::config(tf(
+                "core-proj-missing-cmds",
+                &[("name", FluentValue::from(proj_name))],
             ))),
         }
     }

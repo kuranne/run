@@ -21,6 +21,7 @@ pub use crate::model::config::{
 use crate::model::error::RunError;
 use crate::model::metadata::PackageMetadata;
 use crate::util::glob::match_extension;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::Printer;
 
 /// Tracks config paths already logged via `[ INFO ] Loaded config: ...` in this process.
@@ -154,7 +155,10 @@ fn log_config_loaded(path: &Path) {
     if let Ok(mut guard) = set.lock()
         && guard.insert(path.to_path_buf())
     {
-        Printer::global().info(&format!("Loaded config: {}", path.display()));
+        Printer::global().info(&tf(
+            "err-config-loaded",
+            &[("path", FluentValue::from(path.display().to_string()))],
+        ));
     }
 }
 
@@ -190,8 +194,12 @@ fn validate_toml_table(
     ];
     for (old_key, replacement) in deprecated {
         if table.contains_key(old_key) {
-            return Err(RunError::Config(format!(
-                "Deprecated configuration section '[{old_key}]' is no longer supported; use '{replacement}' instead."
+            return Err(RunError::Config(tf(
+                "err-config-deprecated-section",
+                &[
+                    ("old", FluentValue::from(old_key)),
+                    ("replacement", FluentValue::from(replacement)),
+                ],
             )));
         }
     }
@@ -199,190 +207,218 @@ fn validate_toml_table(
     if let Some(v) = table.get("runners")
         && !v.is_table()
     {
-        return Err(RunError::Config(
-            "'runners' section must be a table (dict)".to_string(),
-        ));
+        return Err(RunError::Config(tf(
+            "err-config-section-must-be-table",
+            &[("section", FluentValue::from("runners"))],
+        )));
     }
 
     if let Some(v) = table.get("presets")
         && !v.is_table()
     {
-        return Err(RunError::Config(
-            "'presets' section must be a table (dict)".to_string(),
-        ));
+        return Err(RunError::Config(tf(
+            "err-config-section-must-be-table",
+            &[("section", FluentValue::from("presets"))],
+        )));
     }
 
     if let Some(v) = table.get("core") {
         let Some(core_tbl) = v.as_table() else {
-            return Err(RunError::Config(
-                "'core' section must be a table (dict)".to_string(),
-            ));
+            return Err(RunError::Config(tf(
+                "err-config-section-must-be-table",
+                &[("section", FluentValue::from("core"))],
+            )));
         };
         for key in ["exclude_files", "exclude_extensions", "exclude_dirs"] {
             if let Some(item) = core_tbl.get(key)
                 && !item.is_array()
             {
-                return Err(RunError::Config(format!("'core.{key}' must be a list")));
+                return Err(RunError::Config(tf(
+                    "err-config-core-must-be-list",
+                    &[("key", FluentValue::from(key))],
+                )));
             }
         }
         for key in ["sandbox", "sandbox_net", "restrict"] {
             if let Some(item) = core_tbl.get(key)
                 && !item.is_bool()
             {
-                return Err(RunError::Config(format!("'core.{key}' must be a boolean")));
+                return Err(RunError::Config(tf(
+                    "err-config-core-must-be-bool",
+                    &[("key", FluentValue::from(key))],
+                )));
             }
+        }
+        if let Some(item) = core_tbl.get("locale")
+            && !item.is_str()
+        {
+            return Err(RunError::Config(t("err-config-core-locale-str")));
         }
     }
 
     if let Some(v) = table.get("vars")
         && !v.is_table()
     {
-        return Err(RunError::Config(
-            "'vars' section must be a table (dict)".to_string(),
-        ));
+        return Err(RunError::Config(tf(
+            "err-config-section-must-be-table",
+            &[("section", FluentValue::from("vars"))],
+        )));
     }
 
     if let Some(v) = table.get("tasks")
         && !v.is_table()
     {
-        return Err(RunError::Config(
-            "'tasks' section must be a table (dict)".to_string(),
-        ));
+        return Err(RunError::Config(tf(
+            "err-config-section-must-be-table",
+            &[("section", FluentValue::from("tasks"))],
+        )));
     }
 
     if let Some(v) = table.get("projects")
         && !v.is_table()
     {
-        return Err(RunError::Config(
-            "'projects' section must be a table (dict)".to_string(),
-        ));
+        return Err(RunError::Config(tf(
+            "err-config-section-must-be-table",
+            &[("section", FluentValue::from("projects"))],
+        )));
     }
 
     if let Some(v) = table.get("templates")
         && !v.is_table()
     {
-        return Err(RunError::Config(
-            "'templates' section must be a table (dict)".to_string(),
-        ));
+        return Err(RunError::Config(tf(
+            "err-config-section-must-be-table",
+            &[("section", FluentValue::from("templates"))],
+        )));
     }
 
     if let Some(v) = table.get("sandbox") {
         let Some(sb) = v.as_table() else {
-            return Err(RunError::Config(
-                "'sandbox' section must be a table (dict)".to_string(),
-            ));
+            return Err(RunError::Config(tf(
+                "err-config-section-must-be-table",
+                &[("section", FluentValue::from("sandbox"))],
+            )));
         };
         if let Some(img_val) = sb.get("image") {
             let Some(img) = img_val.as_str() else {
-                return Err(RunError::Config(
-                    "sandbox 'image' must be a non-empty string".to_string(),
-                ));
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-must-be-nonempty",
+                    &[("key", FluentValue::from("image"))],
+                )));
             };
             let trimmed = img.trim();
             if trimmed.is_empty() {
-                return Err(RunError::Config(
-                    "sandbox 'image' must be a non-empty string".to_string(),
-                ));
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-must-be-nonempty",
+                    &[("key", FluentValue::from("image"))],
+                )));
             }
             if trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) {
-                return Err(RunError::Config(format!(
-                    "Invalid sandbox image name '{img}'"
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-invalid-image",
+                    &[("image", FluentValue::from(img))],
                 )));
             }
         }
         if let Some(df_val) = sb.get("dockerfile") {
             let Some(df) = df_val.as_str() else {
-                return Err(RunError::Config(
-                    "sandbox 'dockerfile' must be a non-empty string".to_string(),
-                ));
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-must-be-nonempty",
+                    &[("key", FluentValue::from("dockerfile"))],
+                )));
             };
             if df.trim().is_empty() {
-                return Err(RunError::Config(
-                    "sandbox 'dockerfile' must be a non-empty string".to_string(),
-                ));
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-must-be-nonempty",
+                    &[("key", FluentValue::from("dockerfile"))],
+                )));
             }
             if !configured_file_exists(df, base_dir) {
-                return Err(RunError::Config(format!(
-                    "Configured sandbox Dockerfile '{df}' not found"
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-dockerfile-missing",
+                    &[("path", FluentValue::from(df))],
                 )));
             }
         }
         if let Some(comp_val) = sb.get("compose") {
             let Some(compose) = comp_val.as_str() else {
-                return Err(RunError::Config(
-                    "sandbox 'compose' must be a non-empty string".to_string(),
-                ));
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-must-be-nonempty",
+                    &[("key", FluentValue::from("compose"))],
+                )));
             };
             if compose.trim().is_empty() {
-                return Err(RunError::Config(
-                    "sandbox 'compose' must be a non-empty string".to_string(),
-                ));
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-must-be-nonempty",
+                    &[("key", FluentValue::from("compose"))],
+                )));
             }
             if !configured_file_exists(compose, base_dir) {
-                return Err(RunError::Config(format!(
-                    "Configured sandbox compose file '{compose}' not found"
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-compose-missing",
+                    &[("path", FluentValue::from(compose))],
                 )));
             }
         }
         if let Some(svc_val) = sb.get("compose_service") {
             let Some(svc) = svc_val.as_str() else {
-                return Err(RunError::Config(
-                    "sandbox 'compose_service' must be a non-empty string".to_string(),
-                ));
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-must-be-nonempty",
+                    &[("key", FluentValue::from("compose_service"))],
+                )));
             };
             if svc.trim().is_empty() {
-                return Err(RunError::Config(
-                    "sandbox 'compose_service' must be a non-empty string".to_string(),
-                ));
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-must-be-nonempty",
+                    &[("key", FluentValue::from("compose_service"))],
+                )));
             }
         }
         for key in ["sandbox_net", "restrict", "writable"] {
             if let Some(b) = sb.get(key)
                 && !b.is_bool()
             {
-                return Err(RunError::Config(format!("sandbox '{key}' must be a boolean")));
+                return Err(RunError::Config(tf(
+                    "err-config-sandbox-must-be-bool",
+                    &[("key", FluentValue::from(key))],
+                )));
             }
         }
     }
 
     if let Some(v) = table.get("languages") {
         let Some(arr) = v.as_array() else {
-            return Err(RunError::Config(
-                "'languages' section must be an array of tables ([[languages]])".to_string(),
-            ));
+            return Err(RunError::Config(t("err-config-languages-must-be-array")));
         };
         for item in arr {
             let Some(lang_tbl) = item.as_table() else {
-                return Err(RunError::Config(
-                    "Language config must be a table".to_string(),
-                ));
+                return Err(RunError::Config(t("err-config-lang-must-be-table")));
             };
             let Some(name) = lang_tbl.get("name").and_then(toml::Value::as_str) else {
-                return Err(RunError::Config(
-                    "Language config missing required 'name' field".to_string(),
-                ));
+                return Err(RunError::Config(t("err-config-lang-missing-name")));
             };
             if name.trim().is_empty() {
-                return Err(RunError::Config(
-                    "Language config 'name' must be a non-empty string".to_string(),
-                ));
+                return Err(RunError::Config(t("err-config-lang-empty-name")));
             }
             let Some(exts) = lang_tbl.get("extensions") else {
-                return Err(RunError::Config(format!(
-                    "Language '{name}' missing required 'extensions' list"
+                return Err(RunError::Config(tf(
+                    "err-config-lang-missing-exts",
+                    &[("name", FluentValue::from(name))],
                 )));
             };
             if !exts.is_array() {
-                return Err(RunError::Config(format!(
-                    "Language '{name}' 'extensions' must be a list"
+                return Err(RunError::Config(tf(
+                    "err-config-lang-exts-must-be-list",
+                    &[("name", FluentValue::from(name))],
                 )));
             }
             let has_exec = ["runner", "compile", "command", "build"]
                 .iter()
                 .any(|k| lang_tbl.contains_key(*k));
             if !has_exec {
-                return Err(RunError::Config(format!(
-                    "Language '{name}' missing required 'runner', 'compile', or 'command' definition"
+                return Err(RunError::Config(tf(
+                    "err-config-lang-missing-exec",
+                    &[("name", FluentValue::from(name))],
                 )));
             }
         }
@@ -397,10 +433,15 @@ fn deserialize_section<T: serde::de::DeserializeOwned + Default>(
     key: &str,
 ) -> Result<T, RunError> {
     match table.get(key) {
-        Some(val) => val
-            .clone()
-            .try_into::<T>()
-            .map_err(|err| RunError::Config(format!("Invalid '[{key}]' section: {err}"))),
+        Some(val) => val.clone().try_into::<T>().map_err(|err| {
+            RunError::Config(tf(
+                "err-config-invalid-section",
+                &[
+                    ("section", FluentValue::from(key)),
+                    ("err", FluentValue::from(err.to_string())),
+                ],
+            ))
+        }),
         None => Ok(T::default()),
     }
 }
@@ -421,9 +462,9 @@ impl Config {
         let resolved_path = match explicit_path {
             Some(path) => {
                 if !path.exists() {
-                    return Err(RunError::Config(format!(
-                        "Config file '{}' not found",
-                        path.display()
+                    return Err(RunError::Config(tf(
+                        "err-config-file-not-found",
+                        &[("path", FluentValue::from(path.display().to_string()))],
                     )));
                 }
                 Some(path.to_path_buf())
@@ -436,7 +477,13 @@ impl Config {
         };
 
         let content = fs::read_to_string(&config_path).map_err(|err| {
-            RunError::Config(format!("Failed to read {}: {err}", config_path.display()))
+            RunError::Config(tf(
+                "err-config-read-failed",
+                &[
+                    ("path", FluentValue::from(config_path.display().to_string())),
+                    ("err", FluentValue::from(err.to_string())),
+                ],
+            ))
         })?;
         let base_dir = config_path.parent().or(cwd);
         let cfg = Self::from_toml_str(&content, Some(config_path.clone()), base_dir)?;
@@ -459,12 +506,16 @@ impl Config {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "Run.toml".to_string());
-            RunError::Config(format!("Failed to parse {loc}: {err}"))
+            RunError::Config(tf(
+                "err-config-parse-failed",
+                &[
+                    ("loc", FluentValue::from(loc)),
+                    ("err", FluentValue::from(err.to_string())),
+                ],
+            ))
         })?;
         let Some(table) = root.as_table() else {
-            return Err(RunError::Config(
-                "Root of Run.toml must be a TOML table".to_string(),
-            ));
+            return Err(RunError::Config(t("err-config-root-must-be-table")));
         };
 
         validate_toml_table(table, base_dir)?;
@@ -478,10 +529,12 @@ impl Config {
         let presets: BTreeMap<String, BTreeMap<String, PresetFlags>> =
             deserialize_section(table, "presets")?;
         let languages: Vec<CustomLanguageConfig> = match table.get("languages") {
-            Some(v) => v
-                .clone()
-                .try_into::<Vec<CustomLanguageConfig>>()
-                .map_err(|err| RunError::Config(format!("Invalid '[[languages]]' section: {err}")))?,
+            Some(v) => v.clone().try_into::<Vec<CustomLanguageConfig>>().map_err(|err| {
+                RunError::Config(tf(
+                    "err-config-invalid-languages",
+                    &[("err", FluentValue::from(err.to_string()))],
+                ))
+            })?,
             None => Vec::new(),
         };
         let templates: BTreeMap<String, TemplateConfig> = deserialize_section(table, "templates")?;
@@ -490,7 +543,13 @@ impl Config {
         if let Some(proj_table) = table.get("projects").and_then(toml::Value::as_table) {
             for (name, val) in proj_table {
                 let proj_cfg: ProjectConfig = val.clone().try_into().map_err(|err| {
-                    RunError::Config(format!("Invalid '[projects.{name}]' section: {err}"))
+                    RunError::Config(tf(
+                        "err-config-invalid-project",
+                        &[
+                            ("name", FluentValue::from(name.as_str())),
+                            ("err", FluentValue::from(err.to_string())),
+                        ],
+                    ))
                 })?;
                 projects.push((name.clone(), proj_cfg));
             }

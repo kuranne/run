@@ -12,6 +12,7 @@ use std::time::Instant;
 use crate::core::engine::CompilerRunner;
 use crate::core::test_runner::TestcasesRunner;
 use crate::model::options::{BenchStats, UiMode};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{emit_tui_event, Printer, TagColor, UiEvent, Verbosity};
 use crate::util::spinner::ProgressBar;
 
@@ -49,7 +50,7 @@ impl BenchRunner {
         warmup: usize,
     ) -> bool {
         if target_files.is_empty() {
-            runner.printer.error("No target files provided for --bench.");
+            runner.printer.error(&t("core-bench-no-targets"));
             return false;
         }
         let runs = iterations.max(1);
@@ -126,9 +127,21 @@ impl BenchRunner {
             for step in 0..total_steps {
                 let is_warmup = step < warmup;
                 let step_label = if is_warmup {
-                    format!("warmup {}/{warmup}", step + 1)
+                    tf(
+                        "core-bench-warmup-step",
+                        &[
+                            ("step", FluentValue::from((step + 1).to_string())),
+                            ("warmup", FluentValue::from(warmup.to_string())),
+                        ],
+                    )
                 } else {
-                    format!("run {}/{runs}", step - warmup + 1)
+                    tf(
+                        "core-bench-run-step",
+                        &[
+                            ("step", FluentValue::from((step - warmup + 1).to_string())),
+                            ("runs", FluentValue::from(runs.to_string())),
+                        ],
+                    )
                 };
                 progress.update(step + 1, &step_label);
 
@@ -145,15 +158,23 @@ impl BenchRunner {
                     }
                     Ok(false) => {
                         progress.clear();
-                        orig_printer.error(&format!(
-                            "Benchmark aborted: {label} failed during {step_label}"
+                        orig_printer.error(&tf(
+                            "core-bench-abort-failed",
+                            &[
+                                ("label", FluentValue::from(label)),
+                                ("step", FluentValue::from(step_label.as_str())),
+                            ],
                         ));
                         return None;
                     }
                     Err(err) => {
                         progress.clear();
-                        orig_printer.error(&format!(
-                            "Benchmark aborted during {step_label}: {err}"
+                        orig_printer.error(&tf(
+                            "core-bench-abort-err",
+                            &[
+                                ("step", FluentValue::from(step_label.as_str())),
+                                ("err", FluentValue::from(err.to_string())),
+                            ],
                         ));
                         return None;
                     }
@@ -209,22 +230,40 @@ impl BenchRunner {
             1.0
         };
         let summary = if ratio > 1.0 {
-            format!(
-                "Compare: {label_b} is {ratio:.2}x faster than {label_a} (median {} vs {})",
-                Self::format_duration(stats_b.median_secs),
-                Self::format_duration(stats_a.median_secs),
+            let fast_med = Self::format_duration(stats_b.median_secs);
+            let slow_med = Self::format_duration(stats_a.median_secs);
+            tf(
+                "core-bench-compare-faster",
+                &[
+                    ("faster", FluentValue::from(label_b.as_str())),
+                    ("ratio", FluentValue::from(format!("{ratio:.2}"))),
+                    ("slower", FluentValue::from(label_a.as_str())),
+                    ("fast_med", FluentValue::from(fast_med.as_str())),
+                    ("slow_med", FluentValue::from(slow_med.as_str())),
+                ],
             )
         } else if ratio < 1.0 && ratio > 0.0 {
-            format!(
-                "Compare: {label_a} is {:.2}x faster than {label_b} (median {} vs {})",
-                1.0 / ratio,
-                Self::format_duration(stats_a.median_secs),
-                Self::format_duration(stats_b.median_secs),
+            let fast_med = Self::format_duration(stats_a.median_secs);
+            let slow_med = Self::format_duration(stats_b.median_secs);
+            tf(
+                "core-bench-compare-faster",
+                &[
+                    ("faster", FluentValue::from(label_a.as_str())),
+                    ("ratio", FluentValue::from(format!("{:.2}", 1.0 / ratio))),
+                    ("slower", FluentValue::from(label_b.as_str())),
+                    ("fast_med", FluentValue::from(fast_med.as_str())),
+                    ("slow_med", FluentValue::from(slow_med.as_str())),
+                ],
             )
         } else {
-            format!(
-                "Compare: {label_a} and {label_b} have equal median ({})",
-                Self::format_duration(stats_a.median_secs),
+            let med = Self::format_duration(stats_a.median_secs);
+            tf(
+                "core-bench-compare-equal",
+                &[
+                    ("a", FluentValue::from(label_a.as_str())),
+                    ("b", FluentValue::from(label_b.as_str())),
+                    ("med", FluentValue::from(med.as_str())),
+                ],
             )
         };
         runner.printer.status("COMPARE", &summary, TagColor::Cyan);
@@ -308,7 +347,15 @@ impl BenchRunner {
         let mem_part = stats
             .peak_memory_bytes
             .filter(|&b| b > 0)
-            .map(|b| format!(" | Peak Memory: {}", Self::format_memory(b)))
+            .map(|b| {
+                format!(
+                    " | {}",
+                    tf(
+                        "core-bench-report-mem",
+                        &[("mem", FluentValue::from(Self::format_memory(b)))],
+                    )
+                )
+            })
             .unwrap_or_default();
 
         if printer.ui_mode() == UiMode::Modern {
@@ -317,13 +364,28 @@ impl BenchRunner {
             let corner = colors.style_text("╰", TagColor::Gray, false);
             let spark = colors.style_text(&stats.sparkline(), TagColor::Cyan, true);
             let head = colors.style_text(
-                &format!("Bench {label} ({} runs, {} warmup)", stats.runs, stats.warmup),
+                &tf(
+                    "core-bench-modern-head",
+                    &[
+                        ("label", FluentValue::from(label)),
+                        ("runs", FluentValue::from(stats.runs.to_string())),
+                        ("warmup", FluentValue::from(stats.warmup.to_string())),
+                    ],
+                ),
                 TagColor::Green,
                 true,
             );
             let metrics = colors.style_text(
-                &format!(
-                    "min {min_s} · med {med_s} · mean {mean_s} · p95 {p95_s} · max {max_s}{mem_part}"
+                &tf(
+                    "core-bench-modern-metrics",
+                    &[
+                        ("min", FluentValue::from(min_s.as_str())),
+                        ("med", FluentValue::from(med_s.as_str())),
+                        ("mean", FluentValue::from(mean_s.as_str())),
+                        ("p95", FluentValue::from(p95_s.as_str())),
+                        ("max", FluentValue::from(max_s.as_str())),
+                        ("mem_part", FluentValue::from(mem_part.as_str())),
+                    ],
                 ),
                 TagColor::Yellow,
                 false,
@@ -334,11 +396,29 @@ impl BenchRunner {
         } else {
             printer.status(
                 "BENCH",
-                &format!("{label} ({} runs, {} warmup)", stats.runs, stats.warmup),
+                &tf(
+                    "core-bench-plain-head",
+                    &[
+                        ("label", FluentValue::from(label)),
+                        ("runs", FluentValue::from(stats.runs.to_string())),
+                        ("warmup", FluentValue::from(stats.warmup.to_string())),
+                    ],
+                ),
                 TagColor::Cyan,
             );
             println!(
-                "  min: {min_s} | median: {med_s} | mean: {mean_s} | p95: {p95_s} | max: {max_s}{mem_part}"
+                "  {}",
+                tf(
+                    "core-bench-plain-metrics",
+                    &[
+                        ("min", FluentValue::from(min_s.as_str())),
+                        ("med", FluentValue::from(med_s.as_str())),
+                        ("mean", FluentValue::from(mean_s.as_str())),
+                        ("p95", FluentValue::from(p95_s.as_str())),
+                        ("max", FluentValue::from(max_s.as_str())),
+                        ("mem_part", FluentValue::from(mem_part.as_str())),
+                    ],
+                )
             );
         }
     }

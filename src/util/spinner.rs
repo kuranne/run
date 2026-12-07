@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::model::options::UiMode;
+use crate::util::i18n::{tf, FluentValue};
 use crate::util::output::{Colors, Printer, TagColor, Verbosity};
 
 /// Braille spinner frames inspired by Node's `ora` / `cli-spinners`.
@@ -220,9 +221,17 @@ impl ProgressBar {
         let elapsed = self.started_at.elapsed().as_secs_f64();
         let colors = self.printer.colors();
         let corner = colors.style_text("╰", TagColor::Gray, false);
-        let pass_txt = colors.style_text(&format!("✔ {passed} passed"), TagColor::Green, true);
+        let pass_label = tf(
+            "cli-progress-passed",
+            &[("passed", FluentValue::from(passed.to_string()))],
+        );
+        let pass_txt = colors.style_text(&pass_label, TagColor::Green, true);
         let fail_txt = if failed > 0 {
-            colors.style_text(&format!(" · ✖ {failed} failed"), TagColor::Red, true)
+            let fail_label = tf(
+                "cli-progress-failed",
+                &[("failed", FluentValue::from(failed.to_string()))],
+            );
+            colors.style_text(&format!(" · {fail_label}"), TagColor::Red, true)
         } else {
             String::new()
         };

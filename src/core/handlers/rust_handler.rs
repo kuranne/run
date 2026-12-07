@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 use crate::core::registry::{
     dotted_ext_lower, normalize_leading_dash, ExecutionContext, LanguageHandler,
 };
+use crate::model::error::RunError;
 use crate::util::config::Config;
 use crate::util::env::PackageMetadata;
-use crate::model::error::RunError;
+use crate::util::i18n::{t, tf, FluentValue};
 
 /// Return `true` if `path` (or its canonical target) matches any boundary in `stop_dirs`.
 fn is_stop_dir(path: &Path, stop_dirs: &[String]) -> bool {
@@ -82,14 +83,26 @@ impl RustHandler {
         let content = match fs::read_to_string(toml_path) {
             Ok(text) => text,
             Err(err) => {
-                ctx_printer.error(&format!("Failed to read {}: {err}", toml_path.display()));
+                ctx_printer.error(&tf(
+                    "core-rust-read-failed",
+                    &[
+                        ("path", FluentValue::from(toml_path.display().to_string())),
+                        ("err", FluentValue::from(err.to_string())),
+                    ],
+                ));
                 return None;
             }
         };
         let doc: toml::Value = match toml::from_str(&content) {
             Ok(v) => v,
             Err(err) => {
-                ctx_printer.error(&format!("Failed to read {}: {err}", toml_path.display()));
+                ctx_printer.error(&tf(
+                    "core-rust-read-failed",
+                    &[
+                        ("path", FluentValue::from(toml_path.display().to_string())),
+                        ("err", FluentValue::from(err.to_string())),
+                    ],
+                ));
                 return None;
             }
         };
@@ -99,8 +112,9 @@ impl RustHandler {
             .and_then(toml::Value::as_str)?;
         let pkg = raw_name.trim();
         if pkg.is_empty() || pkg.contains('/') || pkg.contains('\\') || pkg.contains("..") {
-            ctx_printer.error(&format!(
-                "Invalid cargo package name containing path traversal characters: '{pkg}'"
+            ctx_printer.error(&tf(
+                "core-rust-invalid-pkg",
+                &[("pkg", FluentValue::from(pkg))],
             ));
             return None;
         }
@@ -124,7 +138,10 @@ impl RustHandler {
 
         if is_release || is_debug {
             let mode_name = if is_release { "release" } else { "debug" };
-            ctx.printer.info(&format!("Building {mode_name}..."));
+            ctx.printer.info(&tf(
+                "core-rust-building",
+                &[("mode", FluentValue::from(mode_name))],
+            ));
 
             let mut build_cmd = vec![cargo, "build".to_string()];
             if is_release {
@@ -136,9 +153,8 @@ impl RustHandler {
                 return Ok(false);
             }
 
-            let pkg_name = Self::get_cargo_package_name(toml, ctx.printer).ok_or_else(|| {
-                RunError::execution("Could not parse package name from Cargo.toml")
-            })?;
+            let pkg_name = Self::get_cargo_package_name(toml, ctx.printer)
+                .ok_or_else(|| RunError::execution(t("core-rust-no-pkg")))?;
             let bin_name = if cfg!(windows) {
                 format!("{pkg_name}.exe")
             } else {
@@ -155,10 +171,12 @@ impl RustHandler {
             let target_bin = fs::canonicalize(&raw_target_bin).unwrap_or(raw_target_bin);
 
             if !target_bin.starts_with(&target_dir) {
-                let msg = format!(
-                    "Target binary '{}' escapes target directory '{}'",
-                    target_bin.display(),
-                    target_dir.display()
+                let msg = tf(
+                    "core-rust-target-escape",
+                    &[
+                        ("bin", FluentValue::from(target_bin.display().to_string())),
+                        ("dir", FluentValue::from(target_dir.display().to_string())),
+                    ],
                 );
                 ctx.printer.error(&msg);
                 return Err(RunError::execution(msg));
@@ -167,7 +185,10 @@ impl RustHandler {
             if target_bin.exists() || ctx.runner.options.dry_run {
                 return ctx.execute_binary(&target_bin, &[]);
             }
-            let msg = format!("Binary not found at {}", target_bin.display());
+            let msg = tf(
+                "core-rust-bin-missing",
+                &[("path", FluentValue::from(target_bin.display().to_string()))],
+            );
             ctx.printer.error(&msg);
             return Err(RunError::execution(msg));
         }

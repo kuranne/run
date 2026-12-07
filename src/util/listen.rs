@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::model::error::RunError;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{Printer, TagColor};
 
 /// Default loopback TCP port used by the Competitive Companion browser extension.
@@ -91,21 +92,21 @@ pub fn parse_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), R
             break pos;
         }
         if buf.len() >= MAX_HEADER_BYTES {
-            return Err(RunError::config(
-                "Competitive Companion HTTP headers exceeded 64 KiB limit.",
-            ));
+            return Err(RunError::config(t("cli-listen-headers-too-large")));
         }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
-            return Err(RunError::config(
-                "Unexpected EOF while reading Competitive Companion HTTP headers.",
-            ));
+            return Err(RunError::config(t("cli-listen-eof-headers")));
         }
         buf.extend_from_slice(&chunk[..n]);
     };
 
-    let header_str = std::str::from_utf8(&buf[..header_split])
-        .map_err(|err| RunError::config(format!("Invalid UTF-8 in HTTP headers: {err}")))?;
+    let header_str = std::str::from_utf8(&buf[..header_split]).map_err(|err| {
+        RunError::config(tf(
+            "cli-listen-invalid-utf8-headers",
+            &[("err", FluentValue::from(err.to_string()))],
+        ))
+    })?;
     let mut lines = header_str.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let method = request_line
@@ -120,7 +121,10 @@ pub fn parse_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), R
             && name.trim().eq_ignore_ascii_case("content-length")
         {
             let parsed = val.trim().parse::<usize>().map_err(|err| {
-                RunError::config(format!("Invalid Content-Length header: {err}"))
+                RunError::config(tf(
+                    "cli-listen-invalid-content-length",
+                    &[("err", FluentValue::from(err.to_string()))],
+                ))
             })?;
             content_length = Some(parsed);
         }
@@ -129,8 +133,9 @@ pub fn parse_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), R
     if let Some(len) = content_length
         && len > MAX_BODY_BYTES
     {
-        return Err(RunError::config(format!(
-            "Competitive Companion payload ({len} bytes) exceeds 16 MiB limit."
+        return Err(RunError::config(tf(
+            "cli-listen-payload-too-large",
+            &[("len", FluentValue::from(len.to_string()))],
         )));
     }
 
@@ -171,9 +176,9 @@ pub fn save_companion_tests(
     force: bool,
 ) -> Result<ListenSummary, RunError> {
     if payload.tests.is_empty() {
-        return Err(RunError::config(format!(
-            "Problem '{}' contained no sample testcases.",
-            payload.name
+        return Err(RunError::config(tf(
+            "cli-listen-no-tests",
+            &[("name", FluentValue::from(payload.name.as_str()))],
         )));
     }
 
@@ -184,9 +189,10 @@ pub fn save_companion_tests(
         if !force {
             for candidate in [&in_path, &ans_path] {
                 if candidate.exists() {
-                    return Err(RunError::config(format!(
-                        "Test file '{}' already exists. Use -f / --force to overwrite.",
-                        candidate.display()
+                    let path_str = candidate.display().to_string();
+                    return Err(RunError::config(tf(
+                        "cli-listen-file-exists",
+                        &[("path", FluentValue::from(path_str))],
                     )));
                 }
             }
@@ -233,9 +239,14 @@ pub fn listen_once_on_listener(
     json_mode: bool,
 ) -> Result<ListenSummary, RunError> {
     if !json_mode {
-        printer.info(&format!(
-            "Listening on http://127.0.0.1:{port} for Competitive Companion (saving to {})...",
-            test_dir.display()
+        let port_str = port.to_string();
+        let td_str = test_dir.display().to_string();
+        printer.info(&tf(
+            "cli-listen-listening",
+            &[
+                ("port", FluentValue::from(port_str)),
+                ("test_dir", FluentValue::from(td_str)),
+            ],
         ));
     }
 
@@ -251,8 +262,9 @@ pub fn listen_once_on_listener(
             Ok(parsed) => parsed,
             Err(err) => {
                 write_http_response(&mut stream, "HTTP/1.1 400 Bad Request");
-                return Err(RunError::config(format!(
-                    "Invalid Competitive Companion JSON payload: {err}"
+                return Err(RunError::config(tf(
+                    "cli-listen-invalid-json",
+                    &[("err", FluentValue::from(err.to_string()))],
                 )));
             }
         };
@@ -269,19 +281,28 @@ pub fn listen_once_on_listener(
 
             let mut limits = Vec::new();
             if let Some(ms) = summary.time_limit_ms {
-                limits.push(format!("Time limit: {ms} ms"));
+                limits.push(tf(
+                    "cli-listen-time-limit",
+                    &[("ms", FluentValue::from(ms.to_string()))],
+                ));
             }
             if let Some(mb) = summary.memory_limit_mb {
-                limits.push(format!("Memory limit: {mb} MB"));
+                limits.push(tf(
+                    "cli-listen-memory-limit",
+                    &[("mb", FluentValue::from(mb.to_string()))],
+                ));
             }
             if !limits.is_empty() {
                 printer.info(&limits.join(" | "));
             }
             printer.status(
                 "PASS",
-                &format!(
-                    "Saved {} test case(s) to {}",
-                    summary.saved_cases, summary.test_dir
+                &tf(
+                    "cli-listen-saved",
+                    &[
+                        ("count", FluentValue::from(summary.saved_cases.to_string())),
+                        ("test_dir", FluentValue::from(summary.test_dir.as_str())),
+                    ],
                 ),
                 TagColor::Green,
             );
@@ -290,9 +311,7 @@ pub fn listen_once_on_listener(
         return Ok(summary);
     }
 
-    Err(RunError::config(
-        "Listener closed before receiving a Competitive Companion payload.",
-    ))
+    Err(RunError::config(t("cli-listen-closed")))
 }
 
 /// Bind `127.0.0.1:<port>` and listen for one Competitive Companion problem payload.
@@ -304,8 +323,12 @@ pub fn listen_once(
     json_mode: bool,
 ) -> Result<ListenSummary, RunError> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| {
-        RunError::config(format!(
-            "Failed to bind Competitive Companion listener on 127.0.0.1:{port}: {err}"
+        RunError::config(tf(
+            "cli-listen-bind-failed",
+            &[
+                ("port", FluentValue::from(port.to_string())),
+                ("err", FluentValue::from(err.to_string())),
+            ],
         ))
     })?;
     listen_once_on_listener(listener, port, test_dir, force, printer, json_mode)

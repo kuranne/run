@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::core::registry::{dotted_ext_lower, ExecutionContext, LanguageHandler};
-use crate::util::config::{Config, CustomLanguageConfig};
 use crate::model::error::RunError;
+use crate::util::config::{Config, CustomLanguageConfig};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::substitutions::VariableSubstitutor;
 
 /// Handler executing user-defined `[[languages]]` configurations and built-in Go.
@@ -29,10 +30,13 @@ impl CustomLanguageHandler {
     ) -> Result<Vec<String>, RunError> {
         let expanded = VariableSubstitutor::substitute_string(template, var_ctx, true);
         let mut tokens = shlex::split(&expanded).ok_or_else(|| {
-            RunError::config(format!("Invalid quoting in language command template: {expanded}"))
+            RunError::config(tf(
+                "core-custom-quoting-cmd",
+                &[("tmpl", FluentValue::from(expanded.as_str()))],
+            ))
         })?;
         if tokens.is_empty() {
-            return Err(RunError::config("Language command template expanded to empty command."));
+            return Err(RunError::config(t("core-custom-empty-cmd")));
         }
         if !extra_flags.is_empty() || !preset_flags.is_empty() {
             let mut merged = Vec::with_capacity(tokens.len() + extra_flags.len() + preset_flags.len());
@@ -87,8 +91,9 @@ impl CustomLanguageHandler {
                 {
                     let expanded_run = VariableSubstitutor::substitute_string(rt, var_ctx, true);
                     let mut run_cmd = shlex::split(&expanded_run).ok_or_else(|| {
-                        RunError::config(format!(
-                            "Invalid quoting in language run template: {expanded_run}"
+                        RunError::config(tf(
+                            "core-custom-quoting-run",
+                            &[("tmpl", FluentValue::from(expanded_run.as_str()))],
                         ))
                     })?;
                     run_cmd.extend(execute_args);
@@ -114,8 +119,9 @@ impl CustomLanguageHandler {
 
         // 3. Structured `runner` + optional `subcommand` + `type` (`"interpreter"` / `"compiler"`).
         let runner_raw = lang_config.runner.as_deref().ok_or_else(|| {
-            RunError::config(format!(
-                "No runner, compile, or command specified for language: {lang_name}"
+            RunError::config(tf(
+                "core-custom-missing-runner",
+                &[("lang", FluentValue::from(lang_name.as_str()))],
             ))
         })?;
         let runner_bin = VariableSubstitutor::substitute_string(runner_raw, var_ctx, false);
@@ -155,8 +161,12 @@ impl CustomLanguageHandler {
                 ctx.runner.output_files.push(out_name.to_path_buf());
                 ctx.execute_binary(out_name, &execute_args)
             }
-            other => Err(RunError::config(format!(
-                "Unknown language type '{other}' for {lang_name}"
+            other => Err(RunError::config(tf(
+                "core-custom-unknown-type",
+                &[
+                    ("kind", FluentValue::from(other)),
+                    ("lang", FluentValue::from(lang_name.as_str())),
+                ],
             ))),
         }
     }
@@ -182,7 +192,10 @@ impl LanguageHandler for CustomLanguageHandler {
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| dotted_ext_lower(fp));
         let lang_config = ctx.config.get_language_by_extension(&ext).ok_or_else(|| {
-            RunError::config(format!("No custom configuration found for {}", fp.display()))
+            RunError::config(tf(
+                "core-custom-no-config",
+                &[("path", FluentValue::from(fp.display().to_string()))],
+            ))
         })?;
         let out_name = ctx.get_executable_path(fp)?;
         let var_ctx = VariableSubstitutor::build_file_context(
@@ -200,9 +213,9 @@ impl LanguageHandler for CustomLanguageHandler {
         }
         let ext = dotted_ext_lower(&paths[0]);
         let lang_config = ctx.config.get_language_by_extension(&ext).ok_or_else(|| {
-            RunError::config(format!(
-                "No custom configuration found for {}",
-                paths[0].display()
+            RunError::config(tf(
+                "core-custom-no-config",
+                &[("path", FluentValue::from(paths[0].display().to_string()))],
             ))
         })?;
         let main_candidate = paths

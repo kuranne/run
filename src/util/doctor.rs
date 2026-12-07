@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::util::env::PackageMetadata;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{Colors, TagColor};
 use crate::util::process::MonitoredChild;
 
@@ -207,7 +208,7 @@ impl Doctor {
         cwd: &Path,
         virtual_env: Option<&str>,
     ) -> io::Result<i32> {
-        let header = colors.style_text("=== System Toolchain Diagnostics ===", TagColor::Cyan, true);
+        let header = colors.style_text(&t("cli-doctor-header"), TagColor::Cyan, true);
         writeln!(w, "\n{header}\n")?;
 
         let doc_meta = DoctorMetadata::get();
@@ -228,10 +229,8 @@ impl Doctor {
                     writeln!(w, "  {badge} {binary:<12} : {version_info}")?;
                 } else {
                     let badge = colors.style_text("[ -- ]", TagColor::Gray, false);
-                    writeln!(
-                        w,
-                        "  {badge} {binary:<12} : Not installed / not in PATH"
-                    )?;
+                    let missing = t("cli-doctor-not-installed");
+                    writeln!(w, "  {badge} {binary:<12} : {missing}")?;
                 }
             }
             writeln!(w)?;
@@ -242,11 +241,11 @@ impl Doctor {
         let venv_active = virtual_env.is_some_and(|v| !v.is_empty())
             || venv_dirs.iter().any(|dir| cwd.join(dir).is_dir());
         let venv_str = if venv_active {
-            "Active / Detected"
+            t("cli-doctor-venv-active")
         } else {
-            "Not detected"
+            t("cli-doctor-venv-missing")
         };
-        let env_header = colors.style_text("Environment:", TagColor::Reset, true);
+        let env_header = colors.style_text(&t("cli-doctor-env-header"), TagColor::Reset, true);
         writeln!(w, "{env_header}")?;
         let venv_badge = if venv_active {
             colors.style_text("[ OK ]", TagColor::Green, false)
@@ -256,7 +255,13 @@ impl Doctor {
         writeln!(w, "  {venv_badge} {:<12} : {venv_str}", "Python venv")?;
 
         let footer = colors.style_text(
-            &format!("Detected {found_total}/{checked_total} development tools."),
+            &tf(
+                "cli-doctor-detected-total",
+                &[
+                    ("found", FluentValue::from(found_total.to_string())),
+                    ("checked", FluentValue::from(checked_total.to_string())),
+                ],
+            ),
             TagColor::Cyan,
             false,
         );

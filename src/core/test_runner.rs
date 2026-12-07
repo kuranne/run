@@ -18,6 +18,7 @@ use crate::core::registry::dotted_ext_lower;
 use crate::core::handlers::java_handler::JavaHandler;
 use crate::model::options::UiMode;
 use crate::util::env::PackageMetadata;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{emit_tui_event, TagColor, UiEvent, Verbosity};
 use crate::util::spinner::ProgressBar;
 
@@ -185,29 +186,38 @@ impl TestcasesRunner {
         }
         if pairs.is_empty() {
             if let Some(ref filter_pat) = runner.base.options.test_filter {
-                runner.printer.warning(&format!(
-                    "No test cases in '{}' matched --filter '{filter_pat}'.",
-                    test_dir.display()
+                runner.printer.warning(&tf(
+                    "core-test-none-matched",
+                    &[
+                        ("dir", FluentValue::from(test_dir.display().to_string())),
+                        ("filter", FluentValue::from(filter_pat.as_str())),
+                    ],
                 ));
             } else {
-                runner.printer.warning(&format!(
-                    "No matching test pairs found in '{}'. Expected *.in + *.out or in*.txt + out*.txt.",
-                    test_dir.display()
+                runner.printer.warning(&tf(
+                    "core-test-none-found",
+                    &[("dir", FluentValue::from(test_dir.display().to_string()))],
                 ));
             }
             return false;
         }
 
         let total = pairs.len();
-        runner.printer.info(&format!(
-            "Discovered {total} test case(s) in {}",
-            test_dir.display()
+        runner.printer.info(&tf(
+            "core-test-discovered",
+            &[
+                ("total", FluentValue::from(total.to_string())),
+                ("dir", FluentValue::from(test_dir.display().to_string())),
+            ],
         ));
         let tui_active = runner.printer.has_tui_sink();
         let ui_mode = runner.printer.ui_mode();
         if !tui_active && ui_mode == UiMode::Plain {
             let banner = runner.printer.colors().style_text(
-                &format!("=== Running Test Suite ({total} cases) ==="),
+                &tf(
+                    "core-test-banner",
+                    &[("total", FluentValue::from(total.to_string()))],
+                ),
                 TagColor::Cyan,
                 true,
             );
@@ -255,10 +265,13 @@ impl TestcasesRunner {
                         if modern_compact {
                             progress.clear();
                         }
-                        runner.printer.error(&format!(
-                            "Test #{} ({}) failed to read input: {err}",
-                            idx + 1,
-                            in_path.display()
+                        runner.printer.error(&tf(
+                            "core-test-read-input-failed",
+                            &[
+                                ("num", FluentValue::from((idx + 1).to_string())),
+                                ("path", FluentValue::from(in_path.display().to_string())),
+                                ("err", FluentValue::from(err.to_string())),
+                            ],
                         ));
                         continue;
                     }
@@ -303,7 +316,13 @@ impl TestcasesRunner {
                             let expected_output = fs::read_to_string(out_path).unwrap_or_default();
                             runner.printer.status(
                                 "FAIL",
-                                &format!("Output mismatch with {exp_str} ({case_name})"),
+                                &tf(
+                                    "core-test-mismatch-case",
+                                    &[
+                                        ("path", FluentValue::from(exp_str.as_str())),
+                                        ("case", FluentValue::from(case_name.as_str())),
+                                    ],
+                                ),
                                 TagColor::Red,
                             );
                             runner.printer.diff(
@@ -328,9 +347,13 @@ impl TestcasesRunner {
                         if modern_compact {
                             progress.clear();
                         }
-                        runner.printer.error(&format!(
-                            "Test #{} ({case_name}) failed with exception: {err}",
-                            idx + 1
+                        runner.printer.error(&tf(
+                            "core-test-case-exception",
+                            &[
+                                ("num", FluentValue::from((idx + 1).to_string())),
+                                ("case", FluentValue::from(case_name.as_str())),
+                                ("err", FluentValue::from(err.to_string())),
+                            ],
                         ));
                         if tui_active {
                             let expected_output = fs::read_to_string(out_path).unwrap_or_default();
@@ -360,7 +383,13 @@ impl TestcasesRunner {
         if tui_active {
             runner.printer.status(
                 if passed_count == total { "PASS" } else { "FAIL" },
-                &format!("Passed: {passed_count}/{total}"),
+                &tf(
+                    "core-test-passed-ratio",
+                    &[
+                        ("passed", FluentValue::from(passed_count.to_string())),
+                        ("total", FluentValue::from(total.to_string())),
+                    ],
+                ),
                 if passed_count == total {
                     TagColor::Green
                 } else {
@@ -371,7 +400,8 @@ impl TestcasesRunner {
             progress.finish(passed_count, total - passed_count);
         } else {
             let colors = runner.printer.colors();
-            let summary_header = colors.style_text("=== Test Summary ===", TagColor::Cyan, true);
+            let summary_header =
+                colors.style_text(&t("core-test-summary-header"), TagColor::Cyan, true);
             let pct = (passed_count as f64 / total as f64) * 100.0;
             let summary_color = if passed_count == total {
                 TagColor::Green
@@ -379,7 +409,14 @@ impl TestcasesRunner {
                 TagColor::Red
             };
             let summary_line = colors.style_text(
-                &format!("Passed: {passed_count}/{total} ({pct:.1}%)"),
+                &tf(
+                    "core-test-passed-pct",
+                    &[
+                        ("passed", FluentValue::from(passed_count.to_string())),
+                        ("total", FluentValue::from(total.to_string())),
+                        ("pct", FluentValue::from(format!("{pct:.1}"))),
+                    ],
+                ),
                 summary_color,
                 false,
             );

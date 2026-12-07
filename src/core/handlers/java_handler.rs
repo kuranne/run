@@ -18,9 +18,10 @@ use regex::Regex;
 use crate::core::registry::{
     dotted_ext_lower, normalize_leading_dash, ExecutionContext, LanguageHandler,
 };
+use crate::model::error::RunError;
 use crate::util::config::Config;
 use crate::util::env::PackageMetadata;
-use crate::model::error::RunError;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::TagColor;
 
 /// Maximum bytes read per Java source file when scanning for `main` (10 MiB, matching `dev:jpm.py`).
@@ -187,11 +188,15 @@ impl LanguageHandler for JavaHandler {
             .get_preset_flags(ctx.runner.options.preset.as_deref(), "java");
 
         let main_class = JPM::get_main_class(fp).ok_or_else(|| {
-            RunError::execution(format!("Could not extract main class from {}", fp.display()))
+            RunError::execution(tf(
+                "core-java-no-main-class",
+                &[("path", FluentValue::from(fp.display().to_string()))],
+            ))
         })?;
         if main_class.starts_with('-') {
-            return Err(RunError::execution(format!(
-                "Invalid main class name: {main_class}"
+            return Err(RunError::execution(tf(
+                "core-java-invalid-main-class",
+                &[("name", FluentValue::from(main_class.as_str()))],
             )));
         }
 
@@ -215,7 +220,10 @@ impl LanguageHandler for JavaHandler {
         if ctx.runner.options.build_only {
             ctx.printer.action(
                 "BUILD",
-                &format!("Java classes compiled successfully for {main_class}"),
+                &tf(
+                    "core-java-built",
+                    &[("name", FluentValue::from(main_class.as_str()))],
+                ),
                 TagColor::Green,
             );
             return Ok(true);
@@ -243,7 +251,7 @@ impl LanguageHandler for JavaHandler {
             .cloned()
             .collect();
         if java_sources.is_empty() {
-            return Err(RunError::config("No Java source files provided for multi-compile."));
+            return Err(RunError::config(t("core-java-no-sources")));
         }
 
         let meta = PackageMetadata::get();
@@ -254,14 +262,15 @@ impl LanguageHandler for JavaHandler {
 
         let main_source = JPM::get_main_file(&java_sources).unwrap_or_else(|| java_sources[0].clone());
         let main_class = JPM::get_main_class(&main_source).ok_or_else(|| {
-            RunError::execution(format!(
-                "Could not extract main class from {}",
-                main_source.display()
+            RunError::execution(tf(
+                "core-java-no-main-class",
+                &[("path", FluentValue::from(main_source.display().to_string()))],
             ))
         })?;
         if main_class.starts_with('-') {
-            return Err(RunError::execution(format!(
-                "Invalid main class name: {main_class}"
+            return Err(RunError::execution(tf(
+                "core-java-invalid-main-class",
+                &[("name", FluentValue::from(main_class.as_str()))],
             )));
         }
 
@@ -293,7 +302,10 @@ impl LanguageHandler for JavaHandler {
         if ctx.runner.options.build_only {
             ctx.printer.action(
                 "BUILD",
-                &format!("Java classes compiled successfully for {main_class}"),
+                &tf(
+                    "core-java-built",
+                    &[("name", FluentValue::from(main_class.as_str()))],
+                ),
                 TagColor::Green,
             );
             return Ok(true);

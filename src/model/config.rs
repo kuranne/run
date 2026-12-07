@@ -21,6 +21,8 @@ pub struct CoreConfig {
     pub sandbox_net: bool,
     /// Enable native bubblewrap restriction when `true`.
     pub restrict: bool,
+    /// Optional UI locale override (e.g. `"en"`).
+    pub locale: Option<String>,
 }
 
 /// Container and restriction configuration under `[sandbox]`.

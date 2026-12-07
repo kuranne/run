@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 
 use crate::util::env::PackageMetadata;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{Printer, TagColor};
 
 /// Embedded `Cargo.toml` used to parse `[package.metadata.run.init]` defaults.
@@ -243,17 +244,20 @@ impl ConfigInitializer {
     ) -> bool {
         let dest = target_dir.join(&PackageMetadata::get().config_file);
         if dest.exists() && !force {
-            printer.warning(&format!("{} already exists.", dest.display()));
-            let _ = write!(writer, "Overwrite existing Run.toml? [y/N]: ");
+            printer.warning(&tf(
+                "cli-init-exists",
+                &[("path", FluentValue::from(dest.display().to_string()))],
+            ));
+            let _ = write!(writer, "{}", t("cli-init-overwrite-prompt"));
             let _ = writer.flush();
             let mut answer = String::new();
             if reader.read_line(&mut answer).is_err() {
-                printer.info("Initialization cancelled.");
+                printer.info(&t("cli-init-cancelled"));
                 return false;
             }
             let normalized = answer.trim().to_ascii_lowercase();
             if normalized != "y" && normalized != "yes" {
-                printer.info("Initialization cancelled.");
+                printer.info(&t("cli-init-cancelled"));
                 return false;
             }
         }
@@ -270,13 +274,19 @@ impl ConfigInitializer {
                 };
                 printer.action(
                     "INIT",
-                    &format!("Generated Run.toml for detected environment: [{detected_str}]"),
+                    &tf(
+                        "cli-init-generated",
+                        &[("detected", FluentValue::from(detected_str))],
+                    ),
                     TagColor::Green,
                 );
                 true
             }
             Err(err) => {
-                printer.error(&format!("Failed to write Run.toml: {err}"));
+                printer.error(&tf(
+                    "cli-init-write-failed",
+                    &[("err", FluentValue::from(err.to_string()))],
+                ));
                 false
             }
         }

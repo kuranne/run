@@ -21,6 +21,7 @@ use crate::util::config::{Config, SandboxConfig};
 use crate::util::env::PackageMetadata;
 use crate::model::error::RunError;
 pub use crate::model::options::{CommandExecutor, ExecOutcome, ExecSpec, UiMode};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{emit_tui_event, Printer, TagColor, UiEvent, Verbosity};
 use crate::util::process::MonitoredChild;
 use crate::util::spinner::Spinner;
@@ -67,7 +68,10 @@ impl CommandExecutor for SystemCommandExecutor {
             } else {
                 let p = Path::new(stdin_path);
                 if p.is_dir() {
-                    let msg = format!("Failed to open stdin file '{stdin_path}': Is a directory");
+                    let msg = tf(
+                        "core-base-stdin-is-dir",
+                        &[("path", FluentValue::from(stdin_path.as_str()))],
+                    );
                     return Err(RunError::execution(msg));
                 }
                 match File::open(p) {
@@ -75,7 +79,13 @@ impl CommandExecutor for SystemCommandExecutor {
                         command.stdin(Stdio::from(file));
                     }
                     Err(err) => {
-                        let msg = format!("Failed to open stdin file '{stdin_path}': {err}");
+                        let msg = tf(
+                            "core-base-stdin-open-failed",
+                            &[
+                                ("path", FluentValue::from(stdin_path.as_str())),
+                                ("err", FluentValue::from(err.to_string())),
+                            ],
+                        );
                         return Err(RunError::execution(msg));
                     }
                 }
@@ -106,7 +116,10 @@ impl CommandExecutor for SystemCommandExecutor {
         {
             let status = command.status().map_err(|err| {
                 if err.kind() == ErrorKind::NotFound {
-                    RunError::execution(format!("Command '{}' not found.", spec.cmd[0]))
+                    RunError::execution(tf(
+                        "core-base-cmd-not-found",
+                        &[("prog", FluentValue::from(spec.cmd[0].as_str()))],
+                    ))
                 } else {
                     RunError::Io(err)
                 }
@@ -115,9 +128,15 @@ impl CommandExecutor for SystemCommandExecutor {
             if !status.success() {
                 let code = exit_code_or_signal(status);
                 return Err(if spec.compiling {
-                    RunError::compilation(format!("Compilation failed with exit code {code}"))
+                    RunError::compilation(tf(
+                        "core-base-compile-failed-code",
+                        &[("code", FluentValue::from(code.to_string()))],
+                    ))
                 } else {
-                    RunError::execution(format!("Execution failed with exit code {code}"))
+                    RunError::execution(tf(
+                        "core-base-exec-failed-code",
+                        &[("code", FluentValue::from(code.to_string()))],
+                    ))
                 });
             }
             return Ok(ExecOutcome {
@@ -136,7 +155,10 @@ impl CommandExecutor for SystemCommandExecutor {
         }
         .map_err(|err| match err {
             RunError::Io(io_err) if io_err.kind() == ErrorKind::NotFound => {
-                RunError::execution(format!("Command '{}' not found.", spec.cmd[0]))
+                RunError::execution(tf(
+                    "core-base-cmd-not-found",
+                    &[("prog", FluentValue::from(spec.cmd[0].as_str()))],
+                ))
             }
             other => other,
         })?;
@@ -191,9 +213,15 @@ impl CommandExecutor for SystemCommandExecutor {
                 });
             }
             return Err(if spec.compiling {
-                RunError::compilation(format!("Compilation timed out after {t_disp} seconds."))
+                RunError::compilation(tf(
+                    "core-base-compile-timeout",
+                    &[("secs", FluentValue::from(t_disp.to_string()))],
+                ))
             } else {
-                RunError::execution(format!("Execution timed out after {t_disp} seconds."))
+                RunError::execution(tf(
+                    "core-base-exec-timeout",
+                    &[("secs", FluentValue::from(t_disp.to_string()))],
+                ))
             });
         }
 
@@ -209,8 +237,12 @@ impl CommandExecutor for SystemCommandExecutor {
                     memory_limit_exceeded: true,
                 });
             }
-            return Err(RunError::execution(format!(
-                "Memory limit exceeded ({used_mb:.2} MB > {limit_mb:.2} MB)."
+            return Err(RunError::execution(tf(
+                "core-base-mem-limit-exceeded",
+                &[
+                    ("used_mb", FluentValue::from(format!("{used_mb:.2}"))),
+                    ("limit_mb", FluentValue::from(format!("{limit_mb:.2}"))),
+                ],
             )));
         }
 
@@ -218,9 +250,15 @@ impl CommandExecutor for SystemCommandExecutor {
         if !output.status.success() {
             let code = exit_code_or_signal(output.status);
             return Err(if spec.compiling {
-                RunError::compilation(format!("Compilation failed with exit code {code}"))
+                RunError::compilation(tf(
+                    "core-base-compile-failed-code",
+                    &[("code", FluentValue::from(code.to_string()))],
+                ))
             } else {
-                RunError::execution(format!("Execution failed with exit code {code}"))
+                RunError::execution(tf(
+                    "core-base-exec-failed-code",
+                    &[("code", FluentValue::from(code.to_string()))],
+                ))
             });
         }
 
@@ -427,7 +465,10 @@ impl BaseRunner {
             match std::io::stdin().read_to_end(&mut buf) {
                 Ok(_) => Some(buf),
                 Err(err) => {
-                    printer.warning(&format!("Failed to read from stdin: {err}"));
+                    printer.warning(&tf(
+                        "core-base-stdin-read-failed",
+                        &[("err", FluentValue::from(err.to_string()))],
+                    ));
                     None
                 }
             }
@@ -502,8 +543,12 @@ impl BaseRunner {
 
         let mut extra_flags = std::mem::take(&mut options.extra_flags);
         if let Some(raw) = extra_flags_str.map(str::trim).filter(|s| !s.is_empty()) {
-            let split = shlex::split(raw)
-                .ok_or_else(|| RunError::config(format!("Invalid quoting in --flags: {raw}")))?;
+            let split = shlex::split(raw).ok_or_else(|| {
+                RunError::config(tf(
+                    "core-base-invalid-flags-quoting",
+                    &[("raw", FluentValue::from(raw))],
+                ))
+            })?;
             extra_flags.extend(split);
         }
 
@@ -520,7 +565,10 @@ impl BaseRunner {
         let mut run_args = Vec::new();
         if let Some(raw) = run_args_str.map(str::trim).filter(|s| !s.is_empty()) {
             let split = shlex::split(raw).ok_or_else(|| {
-                RunError::config(format!("Invalid quoting in --argument: {raw}"))
+                RunError::config(tf(
+                    "core-base-invalid-args-quoting",
+                    &[("raw", FluentValue::from(raw))],
+                ))
             })?;
             run_args.extend(split);
         }
@@ -636,12 +684,14 @@ impl BaseRunner {
             .any(|root| exp_resolved.starts_with(root));
         if !is_inside {
             if !self.options.force {
-                return Err(RunError::config(format!(
-                    "Access denied: Expectation file '{expect_path}' is outside the workspace. Use -f / --force to override."
+                return Err(RunError::config(tf(
+                    "core-base-expect-outside",
+                    &[("path", FluentValue::from(expect_path))],
                 )));
             }
-            self.printer.warning(&format!(
-                "Using expectation file outside workspace due to --force: {expect_path}"
+            self.printer.warning(&tf(
+                "core-base-expect-force",
+                &[("path", FluentValue::from(expect_path))],
             ));
         }
         Ok(())
@@ -726,7 +776,7 @@ impl BaseRunner {
         capture_stdout: bool,
     ) -> Result<RawExecResult, RunError> {
         if cmd.is_empty() {
-            return Err(RunError::execution("Cannot execute an empty command."));
+            return Err(RunError::execution(t("core-base-empty-cmd")));
         }
 
         let tag = if compiling { "COMPILE" } else { "RUN" };
@@ -745,12 +795,14 @@ impl BaseRunner {
 
         if !self.options.unsafe_mode && !SecurityManager::check_suspicious_flags(cmd) {
             if compiling {
-                return Err(RunError::compilation(format!(
-                    "Rejected suspicious flag in compilation command: {cmd_str}"
+                return Err(RunError::compilation(tf(
+                    "core-base-suspicious-compile",
+                    &[("cmd", FluentValue::from(cmd_str.as_str()))],
                 )));
             }
-            return Err(RunError::execution(format!(
-                "Rejected suspicious flag in command: {cmd_str}"
+            return Err(RunError::execution(tf(
+                "core-base-suspicious-run",
+                &[("cmd", FluentValue::from(cmd_str.as_str()))],
             )));
         }
 
@@ -814,24 +866,32 @@ impl BaseRunner {
             .cloned()
             .unwrap_or_else(|| "target".to_string());
         let mut spinner = if compiling {
-            Some(Spinner::start(self.printer, format!("Compiling ({spinner_label})")))
+            Some(Spinner::start(
+                self.printer,
+                tf(
+                    "core-base-compiling",
+                    &[("label", FluentValue::from(spinner_label.as_str()))],
+                ),
+            ))
         } else {
             None
         };
 
         let outcome = self.executor.execute(&spec).inspect_err(|err| {
             if let Some(ref mut sp) = spinner {
-                sp.finish_err("Compilation failed");
+                sp.finish_err(&t("core-base-compile-spinner-failed"));
             }
+            let stdin_prefix = t("core-base-stdin-prefix");
             if let RunError::Execution(msg) = err
-                && msg.starts_with("Failed to open stdin file ")
+                && (msg.starts_with(stdin_prefix.as_str())
+                    || msg.starts_with("Failed to open stdin file "))
             {
                 self.printer.error(msg);
             }
         })?;
 
         if let Some(ref mut sp) = spinner {
-            sp.finish_ok("Compiled");
+            sp.finish_ok(&t("core-base-compiled"));
         }
 
         Ok(RawExecResult {
@@ -954,7 +1014,10 @@ impl BaseRunner {
                             if !self.capture_silent {
                                 self.printer.status(
                                     "PASS",
-                                    &format!("Output matches {exp}"),
+                                    &tf(
+                                        "core-base-output-matches",
+                                        &[("path", FluentValue::from(exp.as_str()))],
+                                    ),
                                     TagColor::Green,
                                 );
                             }
@@ -962,7 +1025,10 @@ impl BaseRunner {
                             if !self.capture_silent {
                                 self.printer.status(
                                     "FAIL",
-                                    &format!("Output mismatch with {exp}"),
+                                    &tf(
+                                        "core-base-output-mismatch",
+                                        &[("path", FluentValue::from(exp.as_str()))],
+                                    ),
                                     TagColor::Red,
                                 );
                                 self.printer.diff(&expected, &res.captured_stdout, exp);
@@ -973,8 +1039,12 @@ impl BaseRunner {
                     }
                     Err(err) => {
                         if !self.capture_silent {
-                            self.printer.error(&format!(
-                                "Failed to read expectation file '{exp}': {err}"
+                            self.printer.error(&tf(
+                                "core-base-expect-read-failed",
+                                &[
+                                    ("path", FluentValue::from(exp.as_str())),
+                                    ("err", FluentValue::from(err.to_string())),
+                                ],
                             ));
                         }
                         self.last_expect_passed = false;
@@ -992,7 +1062,10 @@ impl BaseRunner {
         if self.options.build_only {
             self.printer.action(
                 "BUILD",
-                &format!("Binary generated successfully: {}", bin_path.display()),
+                &tf(
+                    "core-base-binary-generated",
+                    &[("path", FluentValue::from(bin_path.display().to_string()))],
+                ),
                 TagColor::Green,
             );
             return Ok(true);
