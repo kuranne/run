@@ -157,3 +157,112 @@ def test_tasks_platforms_parallel_deps_and_cache_stats_gc(
     assert r_stats.returncode == 0, r_stats.stdout + r_stats.stderr
     assert "Cache bucket:" in r_stats.stdout
     assert "Pruned " in r_stats.stdout
+
+
+def test_tasks_multilevel_dag_json_timeout_cwd_env_args_and_target_cache(
+    work_dir: Path, run_cli: Callable[..., object]
+) -> None:
+    """Verify multi-level parallel DAG (depends_on), --json stages purity, timeout_secs, cwd, RUSTFLAGS, args, and target/ outputs."""
+    import json
+    import time
+
+    (work_dir / "sub_a").mkdir()
+    (work_dir / "sub_b").mkdir()
+    (work_dir / "target" / "release").mkdir(parents=True)
+    (work_dir / "input.txt").write_text("v1\n", encoding="utf-8")
+    (work_dir / "Run.toml").write_text(
+        "[tasks.a]\n"
+        'cwd = "sub_a"\n'
+        'env = { RUSTFLAGS = "-D warnings", STAGE_TAG = "A" }\n'
+        'cmd = "python3 -c \\"import os, time; time.sleep(0.25); print(os.path.basename(os.getcwd()) + \':\' + os.environ.get(\'RUSTFLAGS\', \'\') + \':\' + os.environ.get(\'STAGE_TAG\', \'\'))\\""\n\n'
+        "[tasks.b]\n"
+        'cwd = "sub_b"\n'
+        'cmd = "python3 -c \\"import os, time; time.sleep(0.25); print(os.path.basename(os.getcwd()))\\""\n\n'
+        "[tasks.mid]\n"
+        'depends_on = ["a", "b"]\n'
+        'cmd = "python3 -c \\"print(\'MID\')\\""\n\n'
+        "[tasks.top_a]\n"
+        'depends_on = ["mid"]\n'
+        'cmd = "python3 -c \\"print(\'TOP_A\')\\""\n\n'
+        "[tasks.top_b]\n"
+        'depends_on = ["mid"]\n'
+        'cmd = "python3 -c \\"print(\'TOP_B\')\\""\n\n'
+        "[tasks.verify]\n"
+        'depends_on = ["top_a", "top_b"]\n'
+        'cmd = "python3 -c \\"print(\'VERIFY_OK\')\\""\n\n'
+        "[tasks.slow]\n"
+        "timeout_secs = 0.2\n"
+        'cmd = "python3 -c \\"import time; time.sleep(5)\\""\n\n'
+        "[tasks.bad_rustflags]\n"
+        'env = { RUSTFLAGS = "-C link-arg=-Wl,-rpath,/tmp" }\n'
+        'cmd = "python3 -c \\"print(\'SHOULD_NOT_RUN\')\\""\n\n'
+        "[tasks.build_arg]\n"
+        'cmd = "python3 -c \\"print(\'BUILD:\' + \'{profile}\' + \':\' + \'{workers}\')\\""\n'
+        "[tasks.build_arg.args.profile]\n"
+        'default = "debug"\n'
+        'choices = ["debug", "release"]\n'
+        "[tasks.build_arg.args.workers]\n"
+        'default = "2"\n'
+        'type = "int"\n\n'
+        "[tasks.cached_target]\n"
+        'inputs = ["input.txt"]\n'
+        'outputs = ["target/release/*.artifact"]\n'
+        'env = { MODE = "one" }\n'
+        'cmd = "python3 -c \\"from pathlib import Path; Path(\'target/release/out.artifact\').write_text(\'ok\'); print(\'BUILT_TARGET\')\\""\n',
+        encoding="utf-8",
+    )
+
+    # 1. Multi-level DAG under --json emits pure JSON with mode="task" and all stages.
+    t0 = time.monotonic()
+    r_dag = run_cli(["--json", "--task", "verify"])
+    elapsed = time.monotonic() - t0
+    assert r_dag.returncode == 0, combined_output(r_dag)
+    data = json.loads(r_dag.stdout)
+    assert data["ok"] is True
+    assert data["mode"] == "task"
+    stage_names = [s["name"] for s in data["stages"]]
+    assert set(stage_names) == {"a", "b", "mid", "top_a", "top_b", "verify"}
+    stage_a = next(s for s in data["stages"] if s["name"] == "a")
+    assert "sub_a:-D warnings:A" in stage_a["stdout"]
+    stage_b = next(s for s in data["stages"] if s["name"] == "b")
+    assert "sub_b" in stage_b["stdout"]
+    assert elapsed < 3.0
+
+    # 2. Task-level timeout_secs aborts slow task cleanly.
+    r_to = run_cli(["--json", "--task", "slow"])
+    assert r_to.returncode == 1
+    to_data = json.loads(r_to.stdout)
+    assert to_data["ok"] is False
+    assert "timed out" in combined_output(r_to).lower()
+
+    # 3. Suspicious RUSTFLAGS in task env is rejected without --unsafe.
+    r_bad_rf = run_cli(["--json", "--task", "bad_rustflags"])
+    assert r_bad_rf.returncode == 1
+    assert "SHOULD_NOT_RUN" not in r_bad_rf.stdout
+
+    # 4. Parameterized args with defaults, choices, and int type validation.
+    r_def = run_cli(["build_arg"])
+    assert r_def.returncode == 0, combined_output(r_def)
+    assert "BUILD:debug:2" in r_def.stdout
+
+    r_ok = run_cli(["build_arg", "--", "release", "8"])
+    assert r_ok.returncode == 0, combined_output(r_ok)
+    assert "BUILD:release:8" in r_ok.stdout
+
+    r_choice_err = run_cli(["build_arg", "--", "invalid"])
+    assert r_choice_err.returncode == 1
+    assert "expected one of: debug, release" in strip_ansi(combined_output(r_choice_err))
+
+    r_type_err = run_cli(["build_arg", "--", "release", "notanint"])
+    assert r_type_err.returncode == 1
+    assert "expects type 'int'" in strip_ansi(combined_output(r_type_err))
+
+    # 5. inputs/outputs aliases match files under target/release/.
+    r_c1 = run_cli(["--json", "--task", "cached_target"])
+    assert r_c1.returncode == 0, combined_output(r_c1)
+    assert "BUILT_TARGET" in r_c1.stdout
+    r_c2 = run_cli(["--json", "--task", "cached_target"])
+    assert r_c2.returncode == 0, combined_output(r_c2)
+    c2_data = json.loads(r_c2.stdout)
+    assert c2_data["stages"][0]["skipped"] is True
+    assert c2_data["stages"][0]["skip_reason"] == "up_to_date"

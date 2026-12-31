@@ -12,9 +12,10 @@ use std::path::Path;
 use crate::core::registry::{
     dotted_ext_lower, normalize_leading_dash, ExecutionContext, LanguageHandler, RunnerOptions,
 };
+use crate::model::error::RunError;
 use crate::util::config::Config;
 use crate::util::env::PackageMetadata;
-use crate::model::error::RunError;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::Printer;
 use crate::util::sandbox::{SandboxEnv, SystemSandboxEnv};
 
@@ -38,13 +39,22 @@ impl PythonHandler {
             return true;
         }
         if force {
-            printer.warning(&format!(
-                "Using venv '{venv_name}' with non-matching owner UID {owner_uid} due to --force"
+            printer.warning(&tf(
+                "core-py-venv-force",
+                &[
+                    ("venv", FluentValue::from(venv_name)),
+                    ("uid", FluentValue::from(owner_uid.to_string())),
+                ],
             ));
             true
         } else {
-            printer.warning(&format!(
-                "Skipping venv '{venv_name}': python binary owned by UID {owner_uid} (current UID is {current_uid}). Use -f / --force to override."
+            printer.warning(&tf(
+                "core-py-venv-skip",
+                &[
+                    ("venv", FluentValue::from(venv_name)),
+                    ("owner_uid", FluentValue::from(owner_uid.to_string())),
+                    ("current_uid", FluentValue::from(current_uid.to_string())),
+                ],
             ));
             false
         }
@@ -101,7 +111,10 @@ impl PythonHandler {
                     }
                 }
 
-                printer.info(&format!("Using venv: {venv}"));
+                printer.info(&tf(
+                    "core-py-using-venv",
+                    &[("venv", FluentValue::from(venv.as_str()))],
+                ));
                 return Ok(py_path.to_string_lossy().into_owned());
             }
         }
@@ -116,7 +129,7 @@ impl PythonHandler {
             }
         }
 
-        Err(RunError::config("Not found python runtime path."))
+        Err(RunError::config(t("core-py-not-found")))
     }
 }
 

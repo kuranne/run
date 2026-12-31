@@ -21,6 +21,7 @@ use crate::util::config::{Config, SandboxConfig};
 use crate::util::env::PackageMetadata;
 use crate::model::error::RunError;
 pub use crate::model::options::{CommandExecutor, ExecOutcome, ExecSpec, UiMode};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{emit_tui_event, Printer, TagColor, UiEvent, Verbosity};
 use crate::util::process::MonitoredChild;
 use crate::util::spinner::Spinner;
@@ -54,6 +55,9 @@ impl CommandExecutor for SystemCommandExecutor {
         };
 
         command.env_clear().envs(&spec.env);
+        if let Some(ref cwd) = spec.cwd {
+            command.current_dir(cwd);
+        }
 
         let mut stdin_bytes_to_pipe: Option<Vec<u8>> = None;
         if !spec.compiling
@@ -67,7 +71,10 @@ impl CommandExecutor for SystemCommandExecutor {
             } else {
                 let p = Path::new(stdin_path);
                 if p.is_dir() {
-                    let msg = format!("Failed to open stdin file '{stdin_path}': Is a directory");
+                    let msg = tf(
+                        "core-base-stdin-is-dir",
+                        &[("path", FluentValue::from(stdin_path.as_str()))],
+                    );
                     return Err(RunError::execution(msg));
                 }
                 match File::open(p) {
@@ -75,7 +82,13 @@ impl CommandExecutor for SystemCommandExecutor {
                         command.stdin(Stdio::from(file));
                     }
                     Err(err) => {
-                        let msg = format!("Failed to open stdin file '{stdin_path}': {err}");
+                        let msg = tf(
+                            "core-base-stdin-open-failed",
+                            &[
+                                ("path", FluentValue::from(stdin_path.as_str())),
+                                ("err", FluentValue::from(err.to_string())),
+                            ],
+                        );
                         return Err(RunError::execution(msg));
                     }
                 }
@@ -91,7 +104,7 @@ impl CommandExecutor for SystemCommandExecutor {
             command.stdout(Stdio::inherit());
         }
 
-        if sink_active {
+        if sink_active || spec.capture_stderr {
             command.stderr(Stdio::piped());
         } else if spec.quiet && spec.compiling {
             command.stderr(Stdio::null());
@@ -106,7 +119,10 @@ impl CommandExecutor for SystemCommandExecutor {
         {
             let status = command.status().map_err(|err| {
                 if err.kind() == ErrorKind::NotFound {
-                    RunError::execution(format!("Command '{}' not found.", spec.cmd[0]))
+                    RunError::execution(tf(
+                        "core-base-cmd-not-found",
+                        &[("prog", FluentValue::from(spec.cmd[0].as_str()))],
+                    ))
                 } else {
                     RunError::Io(err)
                 }
@@ -115,15 +131,23 @@ impl CommandExecutor for SystemCommandExecutor {
             if !status.success() {
                 let code = exit_code_or_signal(status);
                 return Err(if spec.compiling {
-                    RunError::compilation(format!("Compilation failed with exit code {code}"))
+                    RunError::compilation(tf(
+                        "core-base-compile-failed-code",
+                        &[("code", FluentValue::from(code.to_string()))],
+                    ))
                 } else {
-                    RunError::execution(format!("Execution failed with exit code {code}"))
+                    RunError::execution(tf(
+                        "core-base-exec-failed-code",
+                        &[("code", FluentValue::from(code.to_string()))],
+                    ))
                 });
             }
             return Ok(ExecOutcome {
                 captured_stdout: String::new(),
+                captured_stderr: String::new(),
                 elapsed_secs,
                 memory_bytes: None,
+                exit_code: 0,
             });
         }
 
@@ -136,7 +160,10 @@ impl CommandExecutor for SystemCommandExecutor {
         }
         .map_err(|err| match err {
             RunError::Io(io_err) if io_err.kind() == ErrorKind::NotFound => {
-                RunError::execution(format!("Command '{}' not found.", spec.cmd[0]))
+                RunError::execution(tf(
+                    "core-base-cmd-not-found",
+                    &[("prog", FluentValue::from(spec.cmd[0].as_str()))],
+                ))
             }
             other => other,
         })?;
@@ -168,9 +195,9 @@ impl CommandExecutor for SystemCommandExecutor {
             kill_info.map(|_| &on_timeout_cb as &dyn Fn()),
         )?;
 
-        if sink_active && !output.stderr.is_empty() {
-            let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
-            emit_tui_event(UiEvent::Stderr(stderr_text));
+        let captured_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if sink_active && !spec.allow_nonzero_exit && !captured_stderr.is_empty() {
+            emit_tui_event(UiEvent::Stderr(captured_stderr.clone()));
         }
 
         if let Some(writer_handle) = stdin_writer {
@@ -191,9 +218,15 @@ impl CommandExecutor for SystemCommandExecutor {
                 });
             }
             return Err(if spec.compiling {
-                RunError::compilation(format!("Compilation timed out after {t_disp} seconds."))
+                RunError::compilation(tf(
+                    "core-base-compile-timeout",
+                    &[("secs", FluentValue::from(t_disp.to_string()))],
+                ))
             } else {
-                RunError::execution(format!("Execution timed out after {t_disp} seconds."))
+                RunError::execution(tf(
+                    "core-base-exec-timeout",
+                    &[("secs", FluentValue::from(t_disp.to_string()))],
+                ))
             });
         }
 
@@ -209,25 +242,55 @@ impl CommandExecutor for SystemCommandExecutor {
                     memory_limit_exceeded: true,
                 });
             }
-            return Err(RunError::execution(format!(
-                "Memory limit exceeded ({used_mb:.2} MB > {limit_mb:.2} MB)."
+            return Err(RunError::execution(tf(
+                "core-base-mem-limit-exceeded",
+                &[
+                    ("used_mb", FluentValue::from(format!("{used_mb:.2}"))),
+                    ("limit_mb", FluentValue::from(format!("{limit_mb:.2}"))),
+                ],
             )));
         }
 
         let captured_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if !output.status.success() {
             let code = exit_code_or_signal(output.status);
+            if spec.allow_nonzero_exit {
+                return Ok(ExecOutcome {
+                    captured_stdout,
+                    captured_stderr,
+                    elapsed_secs,
+                    memory_bytes: output.peak_memory_bytes,
+                    exit_code: code,
+                });
+            }
+            if sink_active && !spec.compiling {
+                emit_tui_event(UiEvent::RunResult {
+                    duration_secs: elapsed_secs,
+                    memory_bytes: output.peak_memory_bytes,
+                    stdout: captured_stdout,
+                    timed_out: false,
+                    memory_limit_exceeded: false,
+                });
+            }
             return Err(if spec.compiling {
-                RunError::compilation(format!("Compilation failed with exit code {code}"))
+                RunError::compilation(tf(
+                    "core-base-compile-failed-code",
+                    &[("code", FluentValue::from(code.to_string()))],
+                ))
             } else {
-                RunError::execution(format!("Execution failed with exit code {code}"))
+                RunError::execution(tf(
+                    "core-base-exec-failed-code",
+                    &[("code", FluentValue::from(code.to_string()))],
+                ))
             });
         }
 
         Ok(ExecOutcome {
             captured_stdout,
+            captured_stderr,
             elapsed_secs,
             memory_bytes: output.peak_memory_bytes,
+            exit_code: 0,
         })
     }
 }
@@ -236,10 +299,14 @@ impl CommandExecutor for SystemCommandExecutor {
 struct RawExecResult {
     /// Captured standard output when `capture_stdout` was requested.
     captured_stdout: String,
+    /// Captured standard error when `capture_stderr` was requested.
+    captured_stderr: String,
     /// Wall-clock execution duration in seconds.
     elapsed_secs: f64,
     /// Harvested peak memory consumption in bytes, if tracked.
     memory_bytes: Option<u64>,
+    /// Child process exit code (`0` on success).
+    exit_code: i32,
     /// Whether `--dry-run` short-circuited execution.
     dry_run: bool,
 }
@@ -277,8 +344,14 @@ pub struct BaseRunner {
     pub last_expect_passed: bool,
     /// When `true`, capture non-compile stdout into `last_captured_stdout` without printing it.
     pub capture_silent: bool,
-    /// Captured stdout from the most recent non-compile command (used by `--stress`).
+    /// Captured stdout from the most recent non-compile command (used by `--stress` and task stages).
     pub last_captured_stdout: String,
+    /// Captured stderr from the most recent command (used by parallel task stages).
+    pub last_captured_stderr: String,
+    /// Optional thread-safe working directory override passed to `Command::current_dir`.
+    pub cwd: Option<PathBuf>,
+    /// Repo-declared `[tasks.<name>].env` overrides merged via [`SecurityManager::merge_trusted_task_env`].
+    pub task_env: BTreeMap<String, String>,
     /// Container sandbox configuration from `Run.toml`.
     pub sandbox_config: SandboxConfig,
     /// Tagged terminal printer.
@@ -427,7 +500,10 @@ impl BaseRunner {
             match std::io::stdin().read_to_end(&mut buf) {
                 Ok(_) => Some(buf),
                 Err(err) => {
-                    printer.warning(&format!("Failed to read from stdin: {err}"));
+                    printer.warning(&tf(
+                        "core-base-stdin-read-failed",
+                        &[("err", FluentValue::from(err.to_string()))],
+                    ));
                     None
                 }
             }
@@ -457,6 +533,8 @@ impl BaseRunner {
         )?;
         cloned.set_executor(Arc::clone(&self.executor));
         cloned.sandbox_config = self.sandbox_config.clone();
+        cloned.cwd = self.cwd.clone();
+        cloned.task_env = self.task_env.clone();
         Ok(cloned)
     }
 
@@ -502,8 +580,12 @@ impl BaseRunner {
 
         let mut extra_flags = std::mem::take(&mut options.extra_flags);
         if let Some(raw) = extra_flags_str.map(str::trim).filter(|s| !s.is_empty()) {
-            let split = shlex::split(raw)
-                .ok_or_else(|| RunError::config(format!("Invalid quoting in --flags: {raw}")))?;
+            let split = shlex::split(raw).ok_or_else(|| {
+                RunError::config(tf(
+                    "core-base-invalid-flags-quoting",
+                    &[("raw", FluentValue::from(raw))],
+                ))
+            })?;
             extra_flags.extend(split);
         }
 
@@ -520,7 +602,10 @@ impl BaseRunner {
         let mut run_args = Vec::new();
         if let Some(raw) = run_args_str.map(str::trim).filter(|s| !s.is_empty()) {
             let split = shlex::split(raw).ok_or_else(|| {
-                RunError::config(format!("Invalid quoting in --argument: {raw}"))
+                RunError::config(tf(
+                    "core-base-invalid-args-quoting",
+                    &[("raw", FluentValue::from(raw))],
+                ))
             })?;
             run_args.extend(split);
         }
@@ -539,6 +624,9 @@ impl BaseRunner {
             last_expect_passed: true,
             capture_silent: false,
             last_captured_stdout: String::new(),
+            last_captured_stderr: String::new(),
+            cwd: None,
+            task_env: BTreeMap::new(),
             sandbox_config: config.get_sandbox_config().clone(),
             printer,
             buffered_stdin,
@@ -599,6 +687,9 @@ impl BaseRunner {
         let exp_resolved = resolve_with_existing_ancestor(Path::new(expect_path));
 
         let mut allowed_roots = Vec::new();
+        if let Some(ref task_cwd) = self.cwd {
+            allowed_roots.push(fs::canonicalize(task_cwd).unwrap_or_else(|_| task_cwd.clone()));
+        }
         if let Ok(cwd) = std::env::current_dir() {
             allowed_roots.push(fs::canonicalize(&cwd).unwrap_or(cwd));
         }
@@ -636,12 +727,14 @@ impl BaseRunner {
             .any(|root| exp_resolved.starts_with(root));
         if !is_inside {
             if !self.options.force {
-                return Err(RunError::config(format!(
-                    "Access denied: Expectation file '{expect_path}' is outside the workspace. Use -f / --force to override."
+                return Err(RunError::config(tf(
+                    "core-base-expect-outside",
+                    &[("path", FluentValue::from(expect_path))],
                 )));
             }
-            self.printer.warning(&format!(
-                "Using expectation file outside workspace due to --force: {expect_path}"
+            self.printer.warning(&tf(
+                "core-base-expect-force",
+                &[("path", FluentValue::from(expect_path))],
             ));
         }
         Ok(())
@@ -726,7 +819,7 @@ impl BaseRunner {
         capture_stdout: bool,
     ) -> Result<RawExecResult, RunError> {
         if cmd.is_empty() {
-            return Err(RunError::execution("Cannot execute an empty command."));
+            return Err(RunError::execution(t("core-base-empty-cmd")));
         }
 
         let tag = if compiling { "COMPILE" } else { "RUN" };
@@ -737,20 +830,24 @@ impl BaseRunner {
                 .action("DRY-RUN", &format!("{tag}: {cmd_str}"), TagColor::Yellow);
             return Ok(RawExecResult {
                 captured_stdout: String::new(),
+                captured_stderr: String::new(),
                 elapsed_secs: 0.0,
                 memory_bytes: None,
+                exit_code: 0,
                 dry_run: true,
             });
         }
 
         if !self.options.unsafe_mode && !SecurityManager::check_suspicious_flags(cmd) {
             if compiling {
-                return Err(RunError::compilation(format!(
-                    "Rejected suspicious flag in compilation command: {cmd_str}"
+                return Err(RunError::compilation(tf(
+                    "core-base-suspicious-compile",
+                    &[("cmd", FluentValue::from(cmd_str.as_str()))],
                 )));
             }
-            return Err(RunError::execution(format!(
-                "Rejected suspicious flag in command: {cmd_str}"
+            return Err(RunError::execution(tf(
+                "core-base-suspicious-run",
+                &[("cmd", FluentValue::from(cmd_str.as_str()))],
             )));
         }
 
@@ -775,10 +872,19 @@ impl BaseRunner {
         }
 
         let custom_env = self.parse_custom_env();
-        let sanitized_env = SecurityManager::sanitize_execution_env(
+        let strict_sandbox = self.options.sandbox || self.options.restrict;
+        let mut sanitized_env = SecurityManager::sanitize_execution_env(
             Some(&custom_env),
-            self.options.sandbox || self.options.restrict,
+            strict_sandbox,
         );
+        if !self.task_env.is_empty() {
+            SecurityManager::merge_trusted_task_env(
+                &mut sanitized_env,
+                &self.task_env,
+                strict_sandbox,
+                self.options.unsafe_mode,
+            )?;
+        }
 
         let WrappedCommand {
             cmd: target_cmd,
@@ -787,6 +893,7 @@ impl BaseRunner {
 
         let is_debug = self.options.debug || self.options.gdb || self.options.lldb;
         let timeout_secs = if is_debug { None } else { self.options.timeout };
+        let sink_active = self.printer.has_tui_sink();
 
         let spec = ExecSpec {
             cmd: target_cmd,
@@ -804,6 +911,9 @@ impl BaseRunner {
                 self.options.mem_limit_bytes
             },
             active_container,
+            cwd: self.cwd.clone(),
+            capture_stderr: sink_active || self.capture_silent,
+            allow_nonzero_exit: !compiling && self.capture_silent,
             quiet: self.options.quiet,
             track_memory: self.options.memory,
         };
@@ -814,30 +924,40 @@ impl BaseRunner {
             .cloned()
             .unwrap_or_else(|| "target".to_string());
         let mut spinner = if compiling {
-            Some(Spinner::start(self.printer, format!("Compiling ({spinner_label})")))
+            Some(Spinner::start(
+                self.printer,
+                tf(
+                    "core-base-compiling",
+                    &[("label", FluentValue::from(spinner_label.as_str()))],
+                ),
+            ))
         } else {
             None
         };
 
         let outcome = self.executor.execute(&spec).inspect_err(|err| {
             if let Some(ref mut sp) = spinner {
-                sp.finish_err("Compilation failed");
+                sp.finish_err(&t("core-base-compile-spinner-failed"));
             }
+            let stdin_prefix = t("core-base-stdin-prefix");
             if let RunError::Execution(msg) = err
-                && msg.starts_with("Failed to open stdin file ")
+                && (msg.starts_with(stdin_prefix.as_str())
+                    || msg.starts_with("Failed to open stdin file "))
             {
                 self.printer.error(msg);
             }
         })?;
 
         if let Some(ref mut sp) = spinner {
-            sp.finish_ok("Compiled");
+            sp.finish_ok(&t("core-base-compiled"));
         }
 
         Ok(RawExecResult {
             captured_stdout: outcome.captured_stdout,
+            captured_stderr: outcome.captured_stderr,
             elapsed_secs: outcome.elapsed_secs,
             memory_bytes: outcome.memory_bytes,
+            exit_code: outcome.exit_code,
             dry_run: false,
         })
     }
@@ -914,6 +1034,22 @@ impl BaseRunner {
         let is_debug = self.options.debug || self.options.gdb || self.options.lldb;
         if !compiling && !is_debug {
             self.last_captured_stdout = res.captured_stdout.clone();
+            self.last_captured_stderr = res.captured_stderr.clone();
+            if res.exit_code != 0 {
+                if tui_active && !self.capture_silent {
+                    emit_tui_event(UiEvent::RunResult {
+                        duration_secs: res.elapsed_secs,
+                        memory_bytes: res.memory_bytes,
+                        stdout: res.captured_stdout.clone(),
+                        timed_out: false,
+                        memory_limit_exceeded: false,
+                    });
+                }
+                return Err(RunError::execution(tf(
+                    "core-base-exec-failed-code",
+                    &[("code", FluentValue::from(res.exit_code.to_string()))],
+                )));
+            }
             if self.capture_silent {
                 // Silent capture mode (e.g. `--stress`): keep output in `last_captured_stdout`.
             } else if tui_active && !res.captured_stdout.is_empty() && !self.options.quiet {
@@ -951,26 +1087,42 @@ impl BaseRunner {
                         )
                         .is_ok()
                         {
-                            self.printer.status(
-                                "PASS",
-                                &format!("Output matches {exp}"),
-                                TagColor::Green,
-                            );
+                            if !self.capture_silent {
+                                self.printer.status(
+                                    "PASS",
+                                    &tf(
+                                        "core-base-output-matches",
+                                        &[("path", FluentValue::from(exp.as_str()))],
+                                    ),
+                                    TagColor::Green,
+                                );
+                            }
                         } else {
-                            self.printer.status(
-                                "FAIL",
-                                &format!("Output mismatch with {exp}"),
-                                TagColor::Red,
-                            );
-                            self.printer.diff(&expected, &res.captured_stdout, exp);
+                            if !self.capture_silent {
+                                self.printer.status(
+                                    "FAIL",
+                                    &tf(
+                                        "core-base-output-mismatch",
+                                        &[("path", FluentValue::from(exp.as_str()))],
+                                    ),
+                                    TagColor::Red,
+                                );
+                                self.printer.diff(&expected, &res.captured_stdout, exp);
+                            }
                             self.last_expect_passed = false;
                             return Ok(false);
                         }
                     }
                     Err(err) => {
-                        self.printer.error(&format!(
-                            "Failed to read expectation file '{exp}': {err}"
-                        ));
+                        if !self.capture_silent {
+                            self.printer.error(&tf(
+                                "core-base-expect-read-failed",
+                                &[
+                                    ("path", FluentValue::from(exp.as_str())),
+                                    ("err", FluentValue::from(err.to_string())),
+                                ],
+                            ));
+                        }
                         self.last_expect_passed = false;
                         return Ok(false);
                     }
@@ -986,7 +1138,10 @@ impl BaseRunner {
         if self.options.build_only {
             self.printer.action(
                 "BUILD",
-                &format!("Binary generated successfully: {}", bin_path.display()),
+                &tf(
+                    "core-base-binary-generated",
+                    &[("path", FluentValue::from(bin_path.display().to_string()))],
+                ),
                 TagColor::Green,
             );
             return Ok(true);
@@ -1341,6 +1496,7 @@ mod tests {
                     captured_stdout: "hello world\n".to_string(),
                     elapsed_secs: 0.05,
                     memory_bytes: Some(4 * 1024 * 1024),
+                    ..Default::default()
                 })
             });
         runner.set_executor(Arc::new(mock));
@@ -1359,6 +1515,7 @@ mod tests {
                 captured_stdout: "different\n".to_string(),
                 elapsed_secs: 0.01,
                 memory_bytes: Some(2 * 1024 * 1024),
+                ..Default::default()
             })
         });
         runner.set_executor(Arc::new(mismatch_mock));
@@ -1379,6 +1536,7 @@ mod tests {
                     captured_stdout: String::new(),
                     elapsed_secs: 0.02,
                     memory_bytes: Some(12 * 1024 * 1024),
+                    ..Default::default()
                 })
             });
         runner.set_executor(Arc::new(compile_mock));
@@ -1435,5 +1593,60 @@ mod tests {
             "--flag".into(),
         ];
         assert_eq!(format_modern_run_label(&run_cached), "solo.out --flag");
+    }
+
+    #[test]
+    fn test_capture_silent_expect_returns_false_on_mismatch() {
+        let expect_path = std::env::temp_dir().join(format!(
+            "run_capture_silent_expect_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&expect_path, "expected\n").expect("write expect");
+
+        let cfg = Config::default();
+        let opts = RunnerOptions {
+            force: true,
+            expect: Some(expect_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut runner = BaseRunner::new_with_stdin(
+            opts,
+            None,
+            None,
+            &cfg,
+            plain_printer(),
+            None,
+        )
+        .expect("runner");
+        runner.capture_silent = true;
+
+        let mut mock = MockCommandExecutor::new();
+        mock.expect_execute().times(1).returning(|_| {
+            Ok(ExecOutcome {
+                captured_stdout: "expected\n".to_string(),
+                elapsed_secs: 0.01,
+                memory_bytes: None,
+                ..Default::default()
+            })
+        });
+        runner.set_executor(Arc::new(mock));
+        assert!(runner.run_command(&["./app".to_string()], false, false).unwrap());
+        assert!(runner.last_expect_passed);
+
+        let mut mismatch_mock = MockCommandExecutor::new();
+        mismatch_mock.expect_execute().times(1).returning(|_| {
+            Ok(ExecOutcome {
+                captured_stdout: "actual\n".to_string(),
+                elapsed_secs: 0.01,
+                memory_bytes: None,
+                ..Default::default()
+            })
+        });
+        runner.set_executor(Arc::new(mismatch_mock));
+        assert!(!runner.run_command(&["./app".to_string()], false, false).unwrap());
+        assert!(!runner.last_expect_passed);
+        assert_eq!(runner.last_captured_stdout, "actual\n");
+
+        let _ = std::fs::remove_file(&expect_path);
     }
 }

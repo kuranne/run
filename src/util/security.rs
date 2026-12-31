@@ -10,8 +10,9 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
-use crate::util::env::{PackageMetadata, is_dangerous_env_var as env_is_dangerous};
 use crate::model::error::RunError;
+use crate::util::env::{PackageMetadata, is_dangerous_env_var as env_is_dangerous};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::Printer;
 
 /// Enforces privilege restrictions, environment sanitization, and compiler flag filtering.
@@ -32,14 +33,11 @@ impl SecurityManager {
     /// Pure privilege check helper allowing unit tests to verify root blocking without UID 0.
     pub fn check_root_with_status(is_root: bool, allow_root: bool) -> Result<(), RunError> {
         if is_root {
-            let msg = "Running as root/administrator is dangerous for compiling/running arbitrary code.";
             if allow_root {
-                Printer::global().warning(&format!("{msg} Proceeding due to override."));
+                Printer::global().warning(&t("err-sec-root-override"));
             } else {
-                Printer::global().error(msg);
-                return Err(RunError::config(
-                    "Execution as root is blocked. Use --unsafe to override.",
-                ));
+                Printer::global().error(&t("err-sec-root-warning"));
+                return Err(RunError::config(t("err-sec-root-blocked")));
             }
         }
         Ok(())
@@ -114,14 +112,86 @@ impl SecurityManager {
                 if !Self::is_dangerous_env_var(k) {
                     env.insert(k.clone(), v.clone());
                 } else {
-                    Printer::global().warning(&format!(
-                        "Rejected dangerous custom environment variable: {k}"
+                    Printer::global().warning(&tf(
+                        "err-sec-dangerous-env",
+                        &[("key", FluentValue::from(k.as_str()))],
                     ));
                 }
             }
         }
 
         env
+    }
+
+    /// Return `true` if `var` is a dynamic-linker, shell-startup, or loader hijack variable
+    /// that must remain blocked even inside explicit `Run.toml` `[tasks.<name>].env` entries.
+    pub fn is_critical_loader_or_shell_env(var: &str) -> bool {
+        let upper = var.to_ascii_uppercase();
+        if upper.starts_with("LD_")
+            || upper.starts_with("DYLD_")
+            || upper.starts_with("BASH_FUNC_")
+        {
+            return true;
+        }
+        matches!(
+            upper.as_str(),
+            "BASH_ENV" | "ENV" | "PROMPT_COMMAND" | "IFS" | "SHELLOPTS" | "GLIBC_TUNABLES" | "GCONV_PATH"
+        )
+    }
+
+    /// Merge explicit `[tasks.<name>].env` pairs from `Run.toml` into an already-sanitized child env map.
+    ///
+    /// Host env, `.env`, CLI `--env`, and `${env:...}` remain strictly gated by
+    /// [`Self::is_dangerous_env_var`]. For repo-declared task env when not inside a sandbox/restrictor:
+    /// - critical loader/shell variables (`LD_*`, `DYLD_*`, `BASH_ENV`, etc.) remain blocked unless `unsafe_mode`;
+    /// - flag-carrying build variables (`RUSTFLAGS`, `GOFLAGS`) are validated via [`Self::check_suspicious_flags`] unless `unsafe_mode`;
+    /// - other build-tool vars (e.g. `RUSTFLAGS = "-D warnings"`) are permitted natively.
+    pub fn merge_trusted_task_env(
+        env: &mut BTreeMap<String, String>,
+        task_env: &BTreeMap<String, String>,
+        strict_sandbox: bool,
+        unsafe_mode: bool,
+    ) -> Result<(), RunError> {
+        for (k, v) in task_env {
+            if strict_sandbox {
+                if Self::is_dangerous_env_var(k) {
+                    Printer::global().warning(&tf(
+                        "err-sec-dangerous-env",
+                        &[("key", FluentValue::from(k.as_str()))],
+                    ));
+                    continue;
+                }
+                env.insert(k.clone(), v.clone());
+                continue;
+            }
+
+            if !unsafe_mode && Self::is_critical_loader_or_shell_env(k) {
+                Printer::global().warning(&tf(
+                    "err-sec-dangerous-env",
+                    &[("key", FluentValue::from(k.as_str()))],
+                ));
+                continue;
+            }
+
+            let upper = k.to_ascii_uppercase();
+            if !unsafe_mode && matches!(upper.as_str(), "RUSTFLAGS" | "GOFLAGS") {
+                let tokens = shlex::split(v).unwrap_or_else(|| {
+                    v.split_whitespace().map(ToString::to_string).collect()
+                });
+                if !Self::check_suspicious_flags(&tokens) {
+                    return Err(RunError::config(tf(
+                        "err-sec-suspicious-task-env",
+                        &[
+                            ("key", FluentValue::from(k.as_str())),
+                            ("val", FluentValue::from(v.as_str())),
+                        ],
+                    )));
+                }
+            }
+
+            env.insert(k.clone(), v.clone());
+        }
+        Ok(())
     }
 
     /// Return `true` if all compiler/runtime `flags` are safe, or `false` if any look suspicious.
@@ -134,26 +204,38 @@ impl SecurityManager {
         for (idx, flag) in flags.iter().enumerate() {
             for pattern in &sec.suspicious_flag_substrings {
                 if flag.contains(pattern.as_str()) {
-                    Printer::global().warning(&format!("Suspicious flag detected: {flag}"));
+                    Printer::global().warning(&tf(
+                        "err-sec-suspicious-flag",
+                        &[("flag", FluentValue::from(flag.as_str()))],
+                    ));
                     return false;
                 }
             }
             if sec.suspicious_flag_exact.iter().any(|exact| exact == flag) {
-                Printer::global().warning(&format!("Suspicious flag detected: {flag}"));
+                Printer::global().warning(&tf(
+                    "err-sec-suspicious-flag",
+                    &[("flag", FluentValue::from(flag.as_str()))],
+                ));
                 return false;
             }
             if flag == "-x"
                 && let Some(next_flag) = flags.get(idx + 1)
                 && next_flag.starts_with("assembler")
             {
-                Printer::global().warning(&format!("Suspicious flag detected: -x {next_flag}"));
+                Printer::global().warning(&tf(
+                    "err-sec-suspicious-flag",
+                    &[("flag", FluentValue::from(format!("-x {next_flag}")))],
+                ));
                 return false;
             }
             if flag == "-C"
                 && let Some(next_flag) = flags.get(idx + 1)
                 && (next_flag.starts_with("linker=") || next_flag.starts_with("link-arg="))
             {
-                Printer::global().warning(&format!("Suspicious flag detected: -C {next_flag}"));
+                Printer::global().warning(&tf(
+                    "err-sec-suspicious-flag",
+                    &[("flag", FluentValue::from(format!("-C {next_flag}")))],
+                ));
                 return false;
             }
         }
@@ -405,5 +487,35 @@ mod tests {
         assert!(!SecurityManager::check_suspicious_flags(&s(&[
             "-Clink-arg=-Wl,-rpath"
         ])));
+    }
+
+    #[test]
+    fn test_merge_trusted_task_env_boundary() {
+        let mut env = BTreeMap::new();
+        let mut task_env = BTreeMap::new();
+        task_env.insert("RUSTFLAGS".to_string(), "-D warnings".to_string());
+        task_env.insert("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string());
+        task_env.insert("BASH_ENV".to_string(), "/tmp/rc".to_string());
+        task_env.insert("APP_MODE".to_string(), "ci".to_string());
+
+        // Non-sandbox allows safe RUSTFLAGS and APP_MODE, still blocks loader/shell hijackers.
+        SecurityManager::merge_trusted_task_env(&mut env, &task_env, false, false).unwrap();
+        assert_eq!(env.get("RUSTFLAGS").map(String::as_str), Some("-D warnings"));
+        assert_eq!(env.get("APP_MODE").map(String::as_str), Some("ci"));
+        assert!(!env.contains_key("LD_PRELOAD"));
+        assert!(!env.contains_key("BASH_ENV"));
+
+        // Sandbox mode blocks RUSTFLAGS too.
+        let mut sb_env = BTreeMap::new();
+        SecurityManager::merge_trusted_task_env(&mut sb_env, &task_env, true, false).unwrap();
+        assert!(!sb_env.contains_key("RUSTFLAGS"));
+        assert_eq!(sb_env.get("APP_MODE").map(String::as_str), Some("ci"));
+
+        // Suspicious flag inside RUSTFLAGS is rejected unless unsafe_mode.
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("RUSTFLAGS".to_string(), "-C link-arg=-Wl,-rpath,/tmp".to_string());
+        let mut out = BTreeMap::new();
+        assert!(SecurityManager::merge_trusted_task_env(&mut out, &bad_env, false, false).is_err());
+        assert!(SecurityManager::merge_trusted_task_env(&mut out, &bad_env, false, true).is_ok());
     }
 }

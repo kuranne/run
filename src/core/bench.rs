@@ -12,6 +12,7 @@ use std::time::Instant;
 use crate::core::engine::CompilerRunner;
 use crate::core::test_runner::TestcasesRunner;
 use crate::model::options::{BenchStats, UiMode};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{emit_tui_event, Printer, TagColor, UiEvent, Verbosity};
 use crate::util::spinner::ProgressBar;
 
@@ -49,7 +50,7 @@ impl BenchRunner {
         warmup: usize,
     ) -> bool {
         if target_files.is_empty() {
-            runner.printer.error("No target files provided for --bench.");
+            runner.printer.error(&t("core-bench-no-targets"));
             return false;
         }
         let runs = iterations.max(1);
@@ -110,83 +111,87 @@ impl BenchRunner {
     ) -> bool {
         let orig_time = runner.base.options.time;
         let orig_mem = runner.base.options.memory;
-        let orig_quiet = runner.base.options.quiet;
         let orig_bench = runner.base.options.bench;
-        let orig_printer = runner.printer;
-        let orig_base_printer = runner.base.printer;
         let verbose = runner.printer.verbosity() >= Verbosity::Verbose;
 
         runner.base.options.time = false;
         runner.base.options.memory = true;
-        runner.base.options.quiet = !verbose;
         runner.base.options.bench = Some(runs);
-        if !verbose {
-            let quiet_printer = Printer::with_ui_mode(
-                Verbosity::Quiet,
-                orig_printer.colors(),
-                orig_printer.ui_mode(),
-            );
-            runner.printer = quiet_printer;
-            runner.base.printer = quiet_printer;
-        }
 
-        let total_steps = warmup + runs;
-        let progress = ProgressBar::new(orig_printer, total_steps);
-        let mut samples = Vec::with_capacity(runs);
-        let mut peak_mem: Option<u64> = None;
-        let mut succeeded = true;
+        let result = runner.with_quiet_capture(!verbose, !verbose, false, |runner, orig_printer| {
+            let total_steps = warmup + runs;
+            let progress = ProgressBar::new(orig_printer, total_steps);
+            let mut samples = Vec::with_capacity(runs);
+            let mut peak_mem: Option<u64> = None;
 
-        for step in 0..total_steps {
-            let is_warmup = step < warmup;
-            let step_label = if is_warmup {
-                format!("warmup {}/{warmup}", step + 1)
-            } else {
-                format!("run {}/{runs}", step - warmup + 1)
-            };
-            progress.update(step + 1, &step_label);
+            for step in 0..total_steps {
+                let is_warmup = step < warmup;
+                let step_label = if is_warmup {
+                    tf(
+                        "core-bench-warmup-step",
+                        &[
+                            ("step", FluentValue::from((step + 1).to_string())),
+                            ("warmup", FluentValue::from(warmup.to_string())),
+                        ],
+                    )
+                } else {
+                    tf(
+                        "core-bench-run-step",
+                        &[
+                            ("step", FluentValue::from((step - warmup + 1).to_string())),
+                            ("runs", FluentValue::from(runs.to_string())),
+                        ],
+                    )
+                };
+                progress.update(step + 1, &step_label);
 
-            let t0 = Instant::now();
-            match step_fn(runner) {
-                Ok(true) => {
-                    let elapsed = t0.elapsed().as_secs_f64();
-                    if !is_warmup {
-                        samples.push(elapsed);
-                        if let Some(mem) = runner.base.last_memory_bytes {
-                            peak_mem = Some(peak_mem.map_or(mem, |prev| prev.max(mem)));
+                let t0 = Instant::now();
+                match step_fn(runner) {
+                    Ok(true) => {
+                        let elapsed = t0.elapsed().as_secs_f64();
+                        if !is_warmup {
+                            samples.push(elapsed);
+                            if let Some(mem) = runner.base.last_memory_bytes {
+                                peak_mem = Some(peak_mem.map_or(mem, |prev| prev.max(mem)));
+                            }
                         }
                     }
-                }
-                Ok(false) => {
-                    progress.clear();
-                    orig_printer.error(&format!(
-                        "Benchmark aborted: {label} failed during {step_label}"
-                    ));
-                    succeeded = false;
-                    break;
-                }
-                Err(err) => {
-                    progress.clear();
-                    orig_printer.error(&format!(
-                        "Benchmark aborted during {step_label}: {err}"
-                    ));
-                    succeeded = false;
-                    break;
+                    Ok(false) => {
+                        progress.clear();
+                        orig_printer.error(&tf(
+                            "core-bench-abort-failed",
+                            &[
+                                ("label", FluentValue::from(label)),
+                                ("step", FluentValue::from(step_label.as_str())),
+                            ],
+                        ));
+                        return None;
+                    }
+                    Err(err) => {
+                        progress.clear();
+                        orig_printer.error(&tf(
+                            "core-bench-abort-err",
+                            &[
+                                ("step", FluentValue::from(step_label.as_str())),
+                                ("err", FluentValue::from(err.to_string())),
+                            ],
+                        ));
+                        return None;
+                    }
                 }
             }
-        }
+
+            Some(BenchStats::from_samples(warmup, samples, peak_mem))
+        });
 
         runner.base.options.time = orig_time;
         runner.base.options.memory = orig_mem;
-        runner.base.options.quiet = orig_quiet;
         runner.base.options.bench = orig_bench;
-        runner.printer = orig_printer;
-        runner.base.printer = orig_base_printer;
 
-        if !succeeded {
+        let Some(stats) = result else {
             return false;
-        }
+        };
 
-        let stats = BenchStats::from_samples(warmup, samples, peak_mem);
         Self::emit_report(runner.printer, label, &stats);
         true
     }
@@ -225,22 +230,40 @@ impl BenchRunner {
             1.0
         };
         let summary = if ratio > 1.0 {
-            format!(
-                "Compare: {label_b} is {ratio:.2}x faster than {label_a} (median {} vs {})",
-                Self::format_duration(stats_b.median_secs),
-                Self::format_duration(stats_a.median_secs),
+            let fast_med = Self::format_duration(stats_b.median_secs);
+            let slow_med = Self::format_duration(stats_a.median_secs);
+            tf(
+                "core-bench-compare-faster",
+                &[
+                    ("faster", FluentValue::from(label_b.as_str())),
+                    ("ratio", FluentValue::from(format!("{ratio:.2}"))),
+                    ("slower", FluentValue::from(label_a.as_str())),
+                    ("fast_med", FluentValue::from(fast_med.as_str())),
+                    ("slow_med", FluentValue::from(slow_med.as_str())),
+                ],
             )
         } else if ratio < 1.0 && ratio > 0.0 {
-            format!(
-                "Compare: {label_a} is {:.2}x faster than {label_b} (median {} vs {})",
-                1.0 / ratio,
-                Self::format_duration(stats_a.median_secs),
-                Self::format_duration(stats_b.median_secs),
+            let fast_med = Self::format_duration(stats_a.median_secs);
+            let slow_med = Self::format_duration(stats_b.median_secs);
+            tf(
+                "core-bench-compare-faster",
+                &[
+                    ("faster", FluentValue::from(label_a.as_str())),
+                    ("ratio", FluentValue::from(format!("{:.2}", 1.0 / ratio))),
+                    ("slower", FluentValue::from(label_b.as_str())),
+                    ("fast_med", FluentValue::from(fast_med.as_str())),
+                    ("slow_med", FluentValue::from(slow_med.as_str())),
+                ],
             )
         } else {
-            format!(
-                "Compare: {label_a} and {label_b} have equal median ({})",
-                Self::format_duration(stats_a.median_secs),
+            let med = Self::format_duration(stats_a.median_secs);
+            tf(
+                "core-bench-compare-equal",
+                &[
+                    ("a", FluentValue::from(label_a.as_str())),
+                    ("b", FluentValue::from(label_b.as_str())),
+                    ("med", FluentValue::from(med.as_str())),
+                ],
             )
         };
         runner.printer.status("COMPARE", &summary, TagColor::Cyan);
@@ -266,63 +289,48 @@ impl BenchRunner {
 
         let orig_time = runner.base.options.time;
         let orig_mem = runner.base.options.memory;
-        let orig_quiet = runner.base.options.quiet;
         let orig_bench = runner.base.options.bench;
-        let orig_printer = runner.printer;
-        let orig_base_printer = runner.base.printer;
         let verbose = runner.printer.verbosity() >= Verbosity::Verbose;
 
         runner.base.options.time = false;
         runner.base.options.memory = true;
-        runner.base.options.quiet = !verbose;
         runner.base.options.bench = Some(runs);
-        if !verbose {
-            let quiet_printer = Printer::with_ui_mode(
-                Verbosity::Quiet,
-                orig_printer.colors(),
-                orig_printer.ui_mode(),
-            );
-            runner.printer = quiet_printer;
-            runner.base.printer = quiet_printer;
-        }
 
-        let mut samples = Vec::with_capacity(runs);
-        let mut peak_mem: Option<u64> = None;
-        let mut ok = true;
-        for step in 0..(warmup + runs) {
-            let t0 = Instant::now();
-            let step_ok = if is_compiled
-                && let Some(ref bin) = bin_path
-                && bin.exists()
-            {
-                runner.execute_binary(bin, &[])
-            } else if multi {
-                runner.handle_multi_compile(files)
-            } else {
-                runner.handle_single_file(&files[0])
-            };
-            if step_ok.unwrap_or(false) {
-                let elapsed = t0.elapsed().as_secs_f64();
-                if step >= warmup {
-                    samples.push(elapsed);
-                    if let Some(mem) = runner.base.last_memory_bytes {
-                        peak_mem = Some(peak_mem.map_or(mem, |prev| prev.max(mem)));
+        let stats = runner.with_quiet_capture(!verbose, !verbose, false, |runner, _| {
+            let mut samples = Vec::with_capacity(runs);
+            let mut peak_mem: Option<u64> = None;
+            for step in 0..(warmup + runs) {
+                let t0 = Instant::now();
+                let step_ok = if is_compiled
+                    && let Some(ref bin) = bin_path
+                    && bin.exists()
+                {
+                    runner.execute_binary(bin, &[])
+                } else if multi {
+                    runner.handle_multi_compile(files)
+                } else {
+                    runner.handle_single_file(&files[0])
+                };
+                if step_ok.unwrap_or(false) {
+                    let elapsed = t0.elapsed().as_secs_f64();
+                    if step >= warmup {
+                        samples.push(elapsed);
+                        if let Some(mem) = runner.base.last_memory_bytes {
+                            peak_mem = Some(peak_mem.map_or(mem, |prev| prev.max(mem)));
+                        }
                     }
+                } else {
+                    return None;
                 }
-            } else {
-                ok = false;
-                break;
             }
-        }
+            Some(BenchStats::from_samples(warmup, samples, peak_mem))
+        });
 
         runner.base.options.time = orig_time;
         runner.base.options.memory = orig_mem;
-        runner.base.options.quiet = orig_quiet;
         runner.base.options.bench = orig_bench;
-        runner.printer = orig_printer;
-        runner.base.printer = orig_base_printer;
 
-        ok.then(|| BenchStats::from_samples(warmup, samples, peak_mem))
+        stats
     }
 
     /// Render benchmark summary according to active [`UiMode`] or emit [`UiEvent::BenchSummary`].
@@ -339,7 +347,15 @@ impl BenchRunner {
         let mem_part = stats
             .peak_memory_bytes
             .filter(|&b| b > 0)
-            .map(|b| format!(" | Peak Memory: {}", Self::format_memory(b)))
+            .map(|b| {
+                format!(
+                    " | {}",
+                    tf(
+                        "core-bench-report-mem",
+                        &[("mem", FluentValue::from(Self::format_memory(b)))],
+                    )
+                )
+            })
             .unwrap_or_default();
 
         if printer.ui_mode() == UiMode::Modern {
@@ -348,13 +364,28 @@ impl BenchRunner {
             let corner = colors.style_text("╰", TagColor::Gray, false);
             let spark = colors.style_text(&stats.sparkline(), TagColor::Cyan, true);
             let head = colors.style_text(
-                &format!("Bench {label} ({} runs, {} warmup)", stats.runs, stats.warmup),
+                &tf(
+                    "core-bench-modern-head",
+                    &[
+                        ("label", FluentValue::from(label)),
+                        ("runs", FluentValue::from(stats.runs.to_string())),
+                        ("warmup", FluentValue::from(stats.warmup.to_string())),
+                    ],
+                ),
                 TagColor::Green,
                 true,
             );
             let metrics = colors.style_text(
-                &format!(
-                    "min {min_s} · med {med_s} · mean {mean_s} · p95 {p95_s} · max {max_s}{mem_part}"
+                &tf(
+                    "core-bench-modern-metrics",
+                    &[
+                        ("min", FluentValue::from(min_s.as_str())),
+                        ("med", FluentValue::from(med_s.as_str())),
+                        ("mean", FluentValue::from(mean_s.as_str())),
+                        ("p95", FluentValue::from(p95_s.as_str())),
+                        ("max", FluentValue::from(max_s.as_str())),
+                        ("mem_part", FluentValue::from(mem_part.as_str())),
+                    ],
                 ),
                 TagColor::Yellow,
                 false,
@@ -365,11 +396,29 @@ impl BenchRunner {
         } else {
             printer.status(
                 "BENCH",
-                &format!("{label} ({} runs, {} warmup)", stats.runs, stats.warmup),
+                &tf(
+                    "core-bench-plain-head",
+                    &[
+                        ("label", FluentValue::from(label)),
+                        ("runs", FluentValue::from(stats.runs.to_string())),
+                        ("warmup", FluentValue::from(stats.warmup.to_string())),
+                    ],
+                ),
                 TagColor::Cyan,
             );
             println!(
-                "  min: {min_s} | median: {med_s} | mean: {mean_s} | p95: {p95_s} | max: {max_s}{mem_part}"
+                "  {}",
+                tf(
+                    "core-bench-plain-metrics",
+                    &[
+                        ("min", FluentValue::from(min_s.as_str())),
+                        ("med", FluentValue::from(med_s.as_str())),
+                        ("mean", FluentValue::from(mean_s.as_str())),
+                        ("p95", FluentValue::from(p95_s.as_str())),
+                        ("max", FluentValue::from(max_s.as_str())),
+                        ("mem_part", FluentValue::from(mem_part.as_str())),
+                    ],
+                )
             );
         }
     }
@@ -428,6 +477,7 @@ mod tests {
                 captured_stdout: String::new(),
                 elapsed_secs: 0.005,
                 memory_bytes: Some(2 * 1024 * 1024),
+                ..Default::default()
             })
         });
         runner.base.set_executor(Arc::new(mock));

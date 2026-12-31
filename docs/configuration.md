@@ -107,20 +107,54 @@ run solution.cpp -p release
 
 ## Custom Project Tasks (`[tasks]`)
 
-Define reusable commands in `Run.toml`:
+Define simple commands or structured multi-level parallel DAG workflows in `Run.toml`:
 
 ```toml
 [tasks]
 test = "pytest tests/"
-build = "cargo build --release"
 lint = "flake8 src/"
+
+[tasks.build-rust]
+depends_on = ["test", "lint"] # alias: `deps`
+cwd = "crates/core"           # alias: `dir` (thread-safe per task)
+timeout_secs = 180            # alias: `timeout`
+env = { RUSTFLAGS = "-D warnings" }
+inputs = ["src/**/*.rs", "Cargo.lock"]   # alias: `sources`
+outputs = ["target/release/*.dylib"]     # alias: `generates`
+cmd = "cargo build --release"
+
+[tasks.deploy]
+desc = "Deploy build artifact"
+args = ["env", "tag=latest", "note?"] # shorthand: required, default, optional
+cmd = "echo deploy {env} {tag} {note}"
+
+[tasks.build-app]
+desc = "Build app with typed parameters"
+cmd = "echo build {profile} -j{jobs}"
+
+[tasks.build-app.args.profile]
+default = "debug"
+choices = ["debug", "release"]
+type = "string"
+
+[tasks.build-app.args.jobs]
+default = "4"
+type = "int"
 ```
 
 Usage:
 ```bash
 run test
-run build
+run --task build-rust --jobs 4       # --parallel (default) / --no-parallel
+run --json --compact --task build-rust
+run --jsonl --compact --task build-rust
+run build-app -- release 8
+run --list
 ```
+
+- **DAG & Caching**: Ready stages across multiple DAG levels run concurrently up to `-j`/`--jobs` (disable globally with `--no-parallel` or per root task with `parallel = false`). SHA-256 incremental caching hashes resolved commands, task `env`, and matched `inputs`/`sources` (including explicit `target/` globs).
+- **Security**: Repo-declared `[tasks.<name>].env` allows safe build-tool variables (e.g. `RUSTFLAGS = "-D warnings"`) outside `--sandbox`/`--restrict`, while still blocking loader/shell hijackers (`LD_*`, `DYLD_*`, `BASH_ENV`, etc.) and suspicious compiler flags (unless `--unsafe`). Host env, `.env`, CLI `--env`, and `${env:...}` remain strictly filtered.
+- **Locale**: Set `[core] locale = "en"` (or `RUN_LOCALE` / `--locale <CODE>`) to configure Fluent UI messages.
 
 ## Sandbox & Isolation (`[sandbox]`)
 

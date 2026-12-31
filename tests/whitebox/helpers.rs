@@ -78,5 +78,6 @@ pub fn ok_outcome(stdout: &str) -> Result<ExecOutcome, RunError> {
         captured_stdout: stdout.to_string(),
         elapsed_secs: 0.01,
         memory_bytes: Some(2 * 1024 * 1024),
+        ..Default::default()
     })
 }

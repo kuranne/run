@@ -150,6 +150,8 @@ pub struct RunnerOptions {
     pub warmup: usize,
     /// Emit structured machine-readable JSON output (`--json`).
     pub json: bool,
+    /// Optional override for parallel task DAG execution (`--parallel` / `--no-parallel`).
+    pub parallel: Option<bool>,
 }
 
 /// Statistical summary computed across micro-benchmark iterations (`--bench`).
@@ -267,6 +269,13 @@ pub struct ExecSpec {
     pub mem_limit_bytes: Option<u64>,
     /// Optional active ephemeral container `(engine, container_name)` for timeout cleanup.
     pub active_container: Option<(String, String)>,
+    /// Optional working directory applied via `Command::current_dir` (thread-safe).
+    pub cwd: Option<PathBuf>,
+    /// True when standard error must be captured into [`ExecOutcome::captured_stderr`].
+    pub capture_stderr: bool,
+    /// When `true`, return `Ok(ExecOutcome)` with `exit_code` on non-zero child exits
+    /// so callers can inspect captured stdout/stderr/memory before reporting failure.
+    pub allow_nonzero_exit: bool,
     /// Suppress compiler stdout/stderr when `--quiet` is active.
     pub quiet: bool,
     /// Whether peak memory tracking is requested (`-M` / `--memory`).
@@ -274,14 +283,18 @@ pub struct ExecSpec {
 }
 
 /// Raw execution outcome returned by a [`CommandExecutor`] implementation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ExecOutcome {
     /// Captured standard output when `capture_stdout` was requested.
     pub captured_stdout: String,
+    /// Captured standard error when `capture_stderr` was requested.
+    pub captured_stderr: String,
     /// Wall-clock execution duration in seconds.
     pub elapsed_secs: f64,
     /// Harvested peak memory consumption in bytes, if available.
     pub memory_bytes: Option<u64>,
+    /// Child process exit code (or `-signal` on Unix signals); `0` on success.
+    pub exit_code: i32,
 }
 
 /// Subprocess execution backend for `BaseRunner`, enabling `mockall` white-box testing.

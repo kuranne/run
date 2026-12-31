@@ -5,17 +5,22 @@
 //! [`crate::util::substitutions::VariableSubstitutor`], and glob manifest
 //! matching via [`crate::util::glob::find_matching_manifests`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
 use crate::core::base::BaseRunner;
+use crate::model::config::ResolvedTaskParam;
 use crate::model::error::RunError;
+use crate::model::report::last_non_empty_line;
 use crate::util::cache::CacheManager;
 use crate::util::config::{Config, ProjectConfig, TaskConfig, TaskTable};
 use crate::util::glob::{compile_glob, find_matching_manifests, has_glob_wildcard};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::{Printer, TagColor, UiEvent, emit_tui_event};
 use crate::util::substitutions::{VariableSubstitutor, shell_quote};
 
@@ -84,8 +89,9 @@ pub fn split_compound_command(cmd_str: &str) -> Result<Vec<Vec<String>>, RunErro
     }
 
     if in_single || in_double {
-        return Err(RunError::config(format!(
-            "Invalid quoting in compound command: {cmd_str}"
+        return Err(RunError::config(tf(
+            "core-proj-quoting-compound",
+            &[("cmd", FluentValue::from(cmd_str))],
         )));
     }
     if !current.trim().is_empty() {
@@ -98,7 +104,10 @@ pub fn split_compound_command(cmd_str: &str) -> Result<Vec<Vec<String>>, RunErro
             continue;
         }
         let tokens = shlex::split(&clause).ok_or_else(|| {
-            RunError::config(format!("Invalid quoting in command clause: {clause}"))
+            RunError::config(tf(
+                "core-proj-quoting-clause",
+                &[("clause", FluentValue::from(clause.as_str()))],
+            ))
         })?;
         if !tokens.is_empty() {
             subcommands.push(tokens);
@@ -115,6 +124,9 @@ fn run_step(
     tail_args: &[String],
     runner: &mut BaseRunner,
     compiling: bool,
+    captured_stdout: &mut String,
+    captured_stderr: &mut String,
+    peak_mem: &mut Option<u64>,
 ) -> Result<bool, RunError> {
     let subcmds = split_compound_command(step_str)?;
     if subcmds.is_empty() {
@@ -128,7 +140,19 @@ fn run_step(
         if cmd.is_empty() {
             continue;
         }
-        if !runner.run_command(&cmd, false, compiling)? {
+        let res = runner.run_command(&cmd, false, compiling);
+        if runner.capture_silent {
+            if !runner.last_captured_stdout.is_empty() {
+                captured_stdout.push_str(&runner.last_captured_stdout);
+            }
+            if !runner.last_captured_stderr.is_empty() {
+                captured_stderr.push_str(&runner.last_captured_stderr);
+            }
+        }
+        if let Some(m) = runner.last_memory_bytes {
+            *peak_mem = Some(peak_mem.map_or(m, |prev| prev.max(m)));
+        }
+        if !res? {
             return Ok(false);
         }
     }
@@ -149,22 +173,32 @@ impl TaskRunner {
     pub fn list_tasks(config: &Config, printer: &Printer) -> i32 {
         let tasks = config.get_tasks();
         if tasks.is_empty() {
-            printer.info("No tasks defined in Run.toml.");
+            printer.info(&t("core-proj-no-tasks"));
             return 0;
         }
         for (name, task_cfg) in tasks {
             let line = match task_cfg {
                 TaskConfig::Simple(cmd) => format!("{name} -> {cmd}"),
                 TaskConfig::Detailed(table) => {
-                    let params = if table.params.is_empty() {
+                    let resolved_params = table.resolved_params();
+                    let params = if resolved_params.is_empty() {
                         String::new()
                     } else {
                         format!(
                             " {}",
-                            table
-                                .params
+                            resolved_params
                                 .iter()
-                                .map(|p| format!("<{p}>"))
+                                .map(|p| {
+                                    if p.required {
+                                        format!("<{}>", p.name)
+                                    } else if let Some(ref def) = p.default
+                                        && !def.is_empty()
+                                    {
+                                        format!("[{}={def}]", p.name)
+                                    } else {
+                                        format!("[{}]", p.name)
+                                    }
+                                })
                                 .collect::<Vec<_>>()
                                 .join(" ")
                         )
@@ -184,22 +218,188 @@ impl TaskRunner {
         0
     }
 
-    /// Substitute template variables, resolve DAG `deps` (running independent deps in parallel),
-    /// check OS `platforms`/overrides and SHA-256 `sources`/`generates`, map `params` / `-- <argv>`,
-    /// and run the named `[tasks.<name>]` command chain.
+    /// Substitute template variables, resolve the full multi-level DAG (`deps` / `depends_on`),
+    /// run ready stages in parallel (bounded by `-j`/`--jobs`, toggleable via `--no-parallel`
+    /// or `parallel = false`), check OS `platforms`/overrides and SHA-256 `sources`/`generates`
+    /// (`inputs`/`outputs`), validate `params`/`args`, and emit structured stage events.
     pub fn run_task(
         name: &str,
         config: &Config,
         extra_args: &[String],
         runner: &mut BaseRunner,
     ) -> Result<bool, RunError> {
-        let mut visiting = HashSet::new();
-        let mut completed = HashSet::new();
-        Self::run_task_dag(name, config, extra_args, runner, &mut visiting, &mut completed)
+        let dag = build_task_dag(name, config)?;
+        let root_parallel = match config.get_tasks().get(name) {
+            Some(TaskConfig::Detailed(t)) => t.parallel,
+            _ => None,
+        };
+        let parallel_allowed = !runner.options.dry_run
+            && runner.options.parallel != Some(false)
+            && root_parallel != Some(false);
+        let max_workers = if !parallel_allowed {
+            1
+        } else if let Some(j) = runner.options.jobs {
+            j.max(1)
+        } else {
+            std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(1, 32)
+        };
+
+        let sink_active = runner.printer.has_tui_sink();
+
+        // Fast path for single-node graphs or strictly sequential execution.
+        if max_workers == 1 || dag.nodes.len() == 1 {
+            let mut in_degree = dag.in_degree;
+            let mut ready = dag.ready;
+            while let Some(task_name) = ready.pop_front() {
+                let task_args: &[String] = if task_name == name { extra_args } else { &[] };
+                let res = Self::execute_single_task(&task_name, config, task_args, runner);
+                match res.outcome {
+                    Ok(true) => {
+                        if let Some(deps) = dag.dependents.get(&task_name) {
+                            for next in deps {
+                                if let Some(deg) = in_degree.get_mut(next) {
+                                    *deg = deg.saturating_sub(1);
+                                    if *deg == 0 {
+                                        ready.push_back(next.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(false) => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(true);
+        }
+
+        // Topological ready-queue scheduler with immediate downstream dispatch.
+        let mut in_degree = dag.in_degree;
+        let mut ready = dag.ready;
+        let mut in_flight = 0usize;
+        let mut failed = false;
+        let mut first_err: Option<RunError> = None;
+
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<StageOutcome>();
+
+            while !ready.is_empty() || in_flight > 0 {
+                // Single bottleneck stage with nothing else running executes directly on `runner`.
+                if !failed && in_flight == 0 && ready.len() == 1 {
+                    let task_name = ready.pop_front().expect("checked non-empty");
+                    let task_args: &[String] = if task_name == name { extra_args } else { &[] };
+                    let res = Self::execute_single_task(&task_name, config, task_args, runner);
+                    match res.outcome {
+                        Ok(true) => {
+                            if let Some(deps) = dag.dependents.get(&task_name) {
+                                for next in deps {
+                                    if let Some(deg) = in_degree.get_mut(next) {
+                                        *deg = deg.saturating_sub(1);
+                                        if *deg == 0 {
+                                            ready.push_back(next.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(false) => {
+                            failed = true;
+                        }
+                        Err(err) => {
+                            failed = true;
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                while !failed && in_flight < max_workers {
+                    let Some(task_name) = ready.pop_front() else {
+                        break;
+                    };
+                    let task_args: Vec<String> = if task_name == name {
+                        extra_args.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let tx_clone = tx.clone();
+                    let mut sub_runner = match runner.clone_for_parallel_task(config) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            failed = true;
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            break;
+                        }
+                    };
+                    sub_runner.capture_silent = true;
+                    in_flight += 1;
+                    scope.spawn(move || {
+                        let out = Self::execute_single_task(&task_name, config, &task_args, &mut sub_runner);
+                        let _ = tx_clone.send(out);
+                    });
+                }
+
+                if in_flight > 0 {
+                    let finish = rx.recv().unwrap_or_else(|_| StageOutcome {
+                        name: String::new(),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        outcome: Err(RunError::execution(t("core-proj-parallel-panic"))),
+                    });
+                    in_flight -= 1;
+
+                    if !sink_active {
+                        if !finish.stdout.is_empty() {
+                            print!("{}", finish.stdout);
+                        }
+                        if !finish.stderr.is_empty() {
+                            eprint!("{}", finish.stderr);
+                        }
+                    }
+
+                    match finish.outcome {
+                        Ok(true) => {
+                            if !failed
+                                && let Some(deps) = dag.dependents.get(&finish.name)
+                            {
+                                for next in deps {
+                                    if let Some(deg) = in_degree.get_mut(next) {
+                                        *deg = deg.saturating_sub(1);
+                                        if *deg == 0 {
+                                            ready.push_back(next.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(false) => {
+                            failed = true;
+                        }
+                        Err(err) => {
+                            failed = true;
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(!failed)
     }
 
-    /// Collect source files matching `sources` globs of task `name` (and its `deps`) plus `Run.toml`
-    /// for `run --watch <task>`.
+    /// Collect source files matching `sources`/`inputs` globs of task `name` (and its `deps`)
+    /// plus `Run.toml` for `run --watch <task>`.
     pub fn collect_watch_files(name: &str, config: &Config, cwd: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut seen_tasks = HashSet::new();
@@ -227,43 +427,97 @@ impl TaskRunner {
         out
     }
 
-    fn run_task_dag(
+    /// Execute a single task node (without recursively running its deps), emitting
+    /// `TaskStart`, `TaskSkip`, and `TaskDone` events cleanly.
+    fn execute_single_task(
         name: &str,
         config: &Config,
         extra_args: &[String],
         runner: &mut BaseRunner,
-        visiting: &mut HashSet<String>,
-        completed: &mut HashSet<String>,
-    ) -> Result<bool, RunError> {
-        if completed.contains(name) {
-            return Ok(true);
+    ) -> StageOutcome {
+        let sink_active = runner.printer.has_tui_sink();
+        let prev_capture_silent = runner.capture_silent;
+        if sink_active {
+            runner.capture_silent = true;
         }
-        if !visiting.insert(name.to_string()) {
-            return Err(RunError::config(format!(
-                "Cyclic task dependency detected involving '{name}'."
-            )));
-        }
+        let started = Instant::now();
+        let mut stage_stdout = String::new();
+        let mut stage_stderr = String::new();
+        let mut peak_mem: Option<u64> = None;
 
-        let res = Self::run_task_inner(name, config, extra_args, runner, visiting, completed);
-        visiting.remove(name);
-        if matches!(res, Ok(true)) {
-            completed.insert(name.to_string());
+        let result = Self::execute_single_task_inner(
+            name,
+            config,
+            extra_args,
+            runner,
+            &mut stage_stdout,
+            &mut stage_stderr,
+            &mut peak_mem,
+        );
+
+        runner.capture_silent = prev_capture_silent;
+        let duration_secs = started.elapsed().as_secs_f64();
+
+        match result {
+            TaskRunStatus::Skipped(reason) => {
+                emit_tui_event(UiEvent::TaskSkip {
+                    name: name.to_string(),
+                    reason,
+                });
+                StageOutcome {
+                    name: name.to_string(),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    outcome: Ok(true),
+                }
+            }
+            TaskRunStatus::Finished(outcome) => {
+                let (ok, error) = match &outcome {
+                    Ok(true) => (true, None),
+                    Ok(false) => (false, Some(format!("Task '{name}' failed."))),
+                    Err(err) => (false, Some(err.to_string())),
+                };
+                let summary_src = if !stage_stdout.trim().is_empty() {
+                    &stage_stdout
+                } else {
+                    &stage_stderr
+                };
+                let summary = last_non_empty_line(summary_src, 0);
+                emit_tui_event(UiEvent::TaskDone {
+                    name: name.to_string(),
+                    ok,
+                    duration_secs,
+                    peak_memory_bytes: peak_mem,
+                    stdout: stage_stdout.clone(),
+                    stderr: stage_stderr.clone(),
+                    summary,
+                    error,
+                });
+                StageOutcome {
+                    name: name.to_string(),
+                    stdout: stage_stdout,
+                    stderr: stage_stderr,
+                    outcome,
+                }
+            }
         }
-        res
     }
 
-    fn run_task_inner(
+    fn execute_single_task_inner(
         name: &str,
         config: &Config,
         extra_args: &[String],
         runner: &mut BaseRunner,
-        visiting: &mut HashSet<String>,
-        completed: &mut HashSet<String>,
-    ) -> Result<bool, RunError> {
-        let task_info = config
-            .get_tasks()
-            .get(name)
-            .ok_or_else(|| RunError::config(format!("Task '{name}' not found in Run.toml.")))?;
+        stage_stdout: &mut String,
+        stage_stderr: &mut String,
+        peak_mem: &mut Option<u64>,
+    ) -> TaskRunStatus {
+        let Some(task_info) = config.get_tasks().get(name) else {
+            return TaskRunStatus::Finished(Err(RunError::config(tf(
+                "core-proj-task-missing",
+                &[("name", FluentValue::from(name))],
+            ))));
+        };
 
         let out_dir = runner.options.out_dir.as_deref();
         let mut var_ctx = VariableSubstitutor::build_file_context(None, None, out_dir);
@@ -274,17 +528,26 @@ impl TaskRunner {
         match task_info {
             TaskConfig::Simple(cmd) => {
                 if cmd.trim().is_empty() {
-                    return Err(RunError::config(format!(
-                        "Task '{name}' must define a non-empty command string."
-                    )));
+                    return TaskRunStatus::Finished(Err(RunError::config(tf(
+                        "core-proj-task-empty-cmd",
+                        &[("name", FluentValue::from(name))],
+                    ))));
                 }
-                let append_extra = populate_arg_vars(&mut var_ctx, &[], extra_args, &[cmd.as_str()], name)?;
+                let append_extra = match populate_arg_vars(&mut var_ctx, &[], extra_args, &[cmd.as_str()], name) {
+                    Ok(v) => v,
+                    Err(e) => return TaskRunStatus::Finished(Err(e)),
+                };
                 let task_cmd = VariableSubstitutor::substitute_string(cmd, &var_ctx, true);
+                emit_tui_event(UiEvent::TaskStart {
+                    name: name.to_string(),
+                    deps: Vec::new(),
+                });
                 runner
                     .printer
                     .action("TASK", &format!("{name}: {task_cmd}"), TagColor::Cyan);
                 let step_args: &[String] = if append_extra { extra_args } else { &[] };
-                run_step(&task_cmd, step_args, runner, false)
+                let res = run_step(&task_cmd, step_args, runner, false, stage_stdout, stage_stderr, peak_mem);
+                TaskRunStatus::Finished(res)
             }
             TaskConfig::Detailed(raw_table) => {
                 let table = &raw_table.resolve_for_current_os();
@@ -292,91 +555,14 @@ impl TaskRunner {
                     if !table.silent {
                         runner.printer.status(
                             "SKIP",
-                            &format!("Task '{name}' skipped on current platform."),
+                            &tf(
+                                "core-proj-task-skip-os",
+                                &[("name", FluentValue::from(name))],
+                            ),
                             TagColor::Yellow,
                         );
                     }
-                    return Ok(true);
-                }
-
-                // Collect uncompleted direct deps; run independent leaf/disjoint deps concurrently
-                // when there are 2+ deps and not in dry-run mode.
-                let pending_deps: Vec<&String> = table
-                    .deps
-                    .iter()
-                    .filter(|d| !completed.contains(d.as_str()))
-                    .collect();
-
-                let can_parallelize = pending_deps.len() > 1
-                    && !runner.options.dry_run
-                    && pending_deps.iter().all(|d| match config.get_tasks().get(d.as_str()) {
-                        Some(TaskConfig::Simple(_)) => true,
-                        Some(TaskConfig::Detailed(t)) => t.deps.is_empty(),
-                        None => false,
-                    });
-
-                if can_parallelize {
-                    // Check for cycles with visiting set first.
-                    for dep in &pending_deps {
-                        if visiting.contains(dep.as_str()) {
-                            return Err(RunError::config(format!(
-                                "Cyclic task dependency detected involving '{dep}'."
-                            )));
-                        }
-                    }
-                    let results: Vec<(Result<bool, RunError>, String)> = std::thread::scope(|scope| {
-                        let mut handles = Vec::with_capacity(pending_deps.len());
-                        for dep in &pending_deps {
-                            let dep_name = (*dep).clone();
-                            let mut sub_runner = match runner.clone_for_parallel_task(config) {
-                                Ok(r) => r,
-                                Err(err) => {
-                                    handles.push(scope.spawn(move || (Err(err), String::new())));
-                                    continue;
-                                }
-                            };
-                            sub_runner.capture_silent = true;
-                            handles.push(scope.spawn(move || {
-                                let mut sub_visiting = HashSet::new();
-                                let mut sub_completed = HashSet::new();
-                                let res = Self::run_task_dag(
-                                    &dep_name,
-                                    config,
-                                    &[],
-                                    &mut sub_runner,
-                                    &mut sub_visiting,
-                                    &mut sub_completed,
-                                );
-                                (res, std::mem::take(&mut sub_runner.last_captured_stdout))
-                            }));
-                        }
-                        handles
-                            .into_iter()
-                            .map(|h| {
-                                h.join().unwrap_or_else(|_| {
-                                    (
-                                        Err(RunError::execution("Parallel task worker panicked")),
-                                        String::new(),
-                                    )
-                                })
-                            })
-                            .collect()
-                    });
-                    for (dep, (res, stdout)) in pending_deps.iter().zip(results) {
-                        if !stdout.is_empty() {
-                            print!("{stdout}");
-                        }
-                        if !res? {
-                            return Ok(false);
-                        }
-                        completed.insert((*dep).clone());
-                    }
-                } else {
-                    for dep in &table.deps {
-                        if !Self::run_task_dag(dep, config, &[], runner, visiting, completed)? {
-                            return Ok(false);
-                        }
-                    }
+                    return TaskRunStatus::Skipped("platform".to_string());
                 }
 
                 for (k, v) in &table.vars {
@@ -385,51 +571,98 @@ impl TaskRunner {
 
                 let raw_cmds = table.commands();
                 if raw_cmds.is_empty() && table.deps.is_empty() {
-                    return Err(RunError::config(format!(
-                        "Task '{name}' must define 'cmd', 'cmds', 'command', or 'deps'."
-                    )));
+                    return TaskRunStatus::Finished(Err(RunError::config(tf(
+                        "core-proj-task-missing-keys",
+                        &[("name", FluentValue::from(name))],
+                    ))));
                 }
                 if raw_cmds.is_empty() {
-                    return Ok(true);
+                    emit_tui_event(UiEvent::TaskStart {
+                        name: name.to_string(),
+                        deps: table.deps.clone(),
+                    });
+                    return TaskRunStatus::Finished(Ok(true));
                 }
 
-                let append_extra = populate_arg_vars(&mut var_ctx, &table.params, extra_args, &raw_cmds, name)?;
+                let resolved_params = table.resolved_params();
+                let append_extra = match populate_arg_vars(
+                    &mut var_ctx,
+                    &resolved_params,
+                    extra_args,
+                    &raw_cmds,
+                    name,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return TaskRunStatus::Finished(Err(e)),
+                };
 
                 let resolved_cmds: Vec<String> = raw_cmds
                     .iter()
                     .map(|c| VariableSubstitutor::substitute_string(c, &var_ctx, true))
                     .collect();
 
-                let orig_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let base_cwd = runner
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
                 let task_cwd = if let Some(dir_tmpl) = table.dir.as_deref().or(table.cwd.as_deref()) {
                     let expanded = VariableSubstitutor::substitute_string(dir_tmpl, &var_ctx, false);
                     let p = PathBuf::from(&expanded);
-                    let abs = if p.is_absolute() { p } else { orig_cwd.join(p) };
+                    let abs = if p.is_absolute() { p } else { base_cwd.join(p) };
                     if !abs.is_dir() {
-                        return Err(RunError::config(format!(
-                            "Task '{name}' directory does not exist: {}",
-                            abs.display()
-                        )));
+                        return TaskRunStatus::Finished(Err(RunError::config(tf(
+                            "core-proj-task-dir-missing",
+                            &[
+                                ("name", FluentValue::from(name)),
+                                ("path", FluentValue::from(abs.display().to_string())),
+                            ],
+                        ))));
                     }
                     abs
                 } else {
-                    orig_cwd.clone()
+                    base_cwd.clone()
                 };
 
+                let mut expanded_env = std::collections::BTreeMap::new();
+                for (ek, ev) in &table.env {
+                    let expanded_ev = VariableSubstitutor::substitute_string(ev, &var_ctx, false);
+                    expanded_env.insert(ek.clone(), expanded_ev);
+                }
+
                 let fingerprint_info = if !table.sources.is_empty() && !runner.options.force {
-                    let fp = compute_task_fingerprint(name, table, &var_ctx, &resolved_cmds, &task_cwd)?;
+                    let fp = match compute_task_fingerprint(
+                        name,
+                        table,
+                        &var_ctx,
+                        &resolved_cmds,
+                        &expanded_env,
+                        &task_cwd,
+                    ) {
+                        Ok(fp) => fp,
+                        Err(e) => return TaskRunStatus::Finished(Err(e)),
+                    };
                     if fp.up_to_date {
                         if !table.silent {
-                            runner.printer.info(&format!("Task '{name}' is up to date."));
+                            runner.printer.info(&tf(
+                                "core-proj-task-up-to-date",
+                                &[("name", FluentValue::from(name))],
+                            ));
                         }
-                        return Ok(true);
+                        return TaskRunStatus::Skipped("up_to_date".to_string());
                     }
                     Some(fp)
                 } else {
                     None
                 };
 
-                let prev_env = runner.options.env.clone();
+                emit_tui_event(UiEvent::TaskStart {
+                    name: name.to_string(),
+                    deps: table.deps.clone(),
+                });
+
+                let prev_cwd = runner.cwd.clone();
+                let prev_task_env = runner.task_env.clone();
+                let prev_timeout = runner.options.timeout;
 
                 if table.sandbox {
                     runner.options.sandbox = true;
@@ -440,17 +673,16 @@ impl TaskRunner {
                 if table.restrict {
                     runner.options.restrict = true;
                 }
-                for (ek, ev) in &table.env {
-                    let expanded_ev = VariableSubstitutor::substitute_string(ev, &var_ctx, false);
-                    runner.options.env.push(format!("{ek}={expanded_ev}"));
+                runner.cwd = Some(task_cwd);
+                for (ek, ev) in expanded_env {
+                    runner.task_env.insert(ek, ev);
                 }
-
-                let switched_cwd = task_cwd != orig_cwd;
-                if switched_cwd {
-                    std::env::set_current_dir(&task_cwd)?;
+                if runner.options.timeout.is_none() && table.timeout_secs.is_some() {
+                    runner.options.timeout = table.timeout_secs;
                 }
 
                 let mut all_ok = true;
+                let mut fatal_err: Option<RunError> = None;
                 let total_cmds = resolved_cmds.len();
                 for (idx, cmd_str) in resolved_cmds.iter().enumerate() {
                     if !table.silent {
@@ -464,12 +696,21 @@ impl TaskRunner {
                         } else {
                             &[]
                         };
-                    match run_step(cmd_str, step_args, runner, false) {
+                    match run_step(
+                        cmd_str,
+                        step_args,
+                        runner,
+                        false,
+                        stage_stdout,
+                        stage_stderr,
+                        peak_mem,
+                    ) {
                         Ok(true) => {}
                         Ok(false) => {
                             if table.ignore_error {
-                                runner.printer.warning(&format!(
-                                    "Task '{name}' command failed (ignored via ignore_error)."
+                                runner.printer.warning(&tf(
+                                    "core-proj-task-ignored",
+                                    &[("name", FluentValue::from(name))],
                                 ));
                             } else {
                                 all_ok = false;
@@ -478,42 +719,157 @@ impl TaskRunner {
                         }
                         Err(err) => {
                             if table.ignore_error {
-                                runner.printer.warning(&format!(
-                                    "Task '{name}' command failed ({err}) (ignored via ignore_error)."
+                                runner.printer.warning(&tf(
+                                    "core-proj-task-ignored-err",
+                                    &[
+                                        ("name", FluentValue::from(name)),
+                                        ("err", FluentValue::from(err.to_string())),
+                                    ],
                                 ));
                             } else {
-                                if switched_cwd {
-                                    let _ = std::env::set_current_dir(&orig_cwd);
-                                }
-                                runner.options.env = prev_env;
-                                return Err(err);
+                                fatal_err = Some(err);
+                                break;
                             }
                         }
                     }
                 }
 
-                if switched_cwd {
-                    let _ = std::env::set_current_dir(&orig_cwd);
+                runner.cwd = prev_cwd;
+                runner.task_env = prev_task_env;
+                runner.options.timeout = prev_timeout;
+
+                if let Some(err) = fatal_err {
+                    return TaskRunStatus::Finished(Err(err));
                 }
-                runner.options.env = prev_env;
 
                 if all_ok && let Some(fp) = fingerprint_info {
                     let _ = fp.write_digest();
                 }
 
-                Ok(all_ok)
+                TaskRunStatus::Finished(Ok(all_ok))
             }
         }
     }
 }
 
-/// Populate `${args}`, `${1}`..`${N}`, `${args.<i>}`, and declared `params` into `var_ctx`.
+/// Result status returned from `execute_single_task_inner`.
+enum TaskRunStatus {
+    /// Task was skipped with the given reason (`"platform"` or `"up_to_date"`).
+    Skipped(String),
+    /// Task executed and returned `Ok(true)`, `Ok(false)`, or `Err(...)`.
+    Finished(Result<bool, RunError>),
+}
+
+/// Completed task stage payload passed over the scheduler channel.
+struct StageOutcome {
+    /// Task name.
+    name: String,
+    /// Captured stdout accumulated across all commands in this stage.
+    stdout: String,
+    /// Captured stderr accumulated across all commands in this stage.
+    stderr: String,
+    /// Execution result (`Ok(true)` on success/skip, `Ok(false)` / `Err` on failure).
+    outcome: Result<bool, RunError>,
+}
+
+/// Pre-validated DAG subgraph reachable from the requested root task.
+struct TaskDag {
+    /// All reachable task names in topological order.
+    nodes: Vec<String>,
+    /// Remaining unsatisfied dependency count per task.
+    in_degree: HashMap<String, usize>,
+    /// Reverse adjacency list (`dep -> tasks waiting on dep`).
+    dependents: HashMap<String, Vec<String>>,
+    /// Initial ready queue (`in_degree == 0`).
+    ready: VecDeque<String>,
+}
+
+/// Validate all reachable dependencies, check for cycles (3-color DFS), and build a [`TaskDag`].
+fn build_task_dag(root: &str, config: &Config) -> Result<TaskDag, RunError> {
+    let tasks = config.get_tasks();
+    let mut color: HashMap<String, u8> = HashMap::new(); // 0=unvisited, 1=visiting, 2=done
+    let mut order: Vec<String> = Vec::new();
+    let mut in_degree: HashMap<String, usize> = HashMap::new();
+    let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
+
+    fn visit(
+        name: &str,
+        tasks: &std::collections::BTreeMap<String, TaskConfig>,
+        color: &mut HashMap<String, u8>,
+        order: &mut Vec<String>,
+        in_degree: &mut HashMap<String, usize>,
+        dependents: &mut HashMap<String, Vec<String>>,
+    ) -> Result<(), RunError> {
+        match color.get(name).copied().unwrap_or(0) {
+            2 => return Ok(()),
+            1 => {
+                return Err(RunError::config(tf(
+                    "core-proj-cycle",
+                    &[("name", FluentValue::from(name))],
+                )));
+            }
+            _ => {}
+        }
+
+        let task_cfg = tasks.get(name).ok_or_else(|| {
+            RunError::config(tf(
+                "core-proj-task-missing",
+                &[("name", FluentValue::from(name))],
+            ))
+        })?;
+
+        color.insert(name.to_string(), 1);
+        let mut unique_deps = Vec::new();
+        let mut seen = HashSet::new();
+        if let TaskConfig::Detailed(table) = task_cfg {
+            let resolved = table.resolve_for_current_os();
+            if resolved.matches_current_platform() {
+                for dep in &resolved.deps {
+                    if seen.insert(dep.clone()) {
+                        unique_deps.push(dep.clone());
+                    }
+                }
+            }
+        }
+
+        for dep in &unique_deps {
+            visit(dep, tasks, color, order, in_degree, dependents)?;
+            dependents
+                .entry(dep.clone())
+                .or_default()
+                .push(name.to_string());
+        }
+
+        in_degree.insert(name.to_string(), unique_deps.len());
+        color.insert(name.to_string(), 2);
+        order.push(name.to_string());
+        Ok(())
+    }
+
+    visit(root, tasks, &mut color, &mut order, &mut in_degree, &mut dependents)?;
+
+    let ready: VecDeque<String> = order
+        .iter()
+        .filter(|n| in_degree.get(*n).copied().unwrap_or(0) == 0)
+        .cloned()
+        .collect();
+
+    Ok(TaskDag {
+        nodes: order,
+        in_degree,
+        dependents,
+        ready,
+    })
+}
+
+/// Populate `${args}`, `${1}`..`${N}`, `${args.<i>}`, and declared `params` / `args`
+/// into `var_ctx`, applying defaults and validating `choices` and `type` constraints.
 ///
 /// Returns `true` when `extra_args` were not explicitly referenced by any command template
 /// and should therefore be appended to the final command for backward compatibility.
 fn populate_arg_vars(
     var_ctx: &mut HashMap<String, String>,
-    params: &[String],
+    params: &[ResolvedTaskParam],
     extra_args: &[String],
     raw_cmds: &[&str],
     task_name: &str,
@@ -530,16 +886,61 @@ fn populate_arg_vars(
         var_ctx.insert(format!("args.{idx}"), val.clone());
     }
 
-    for (idx, param_name) in params.iter().enumerate() {
-        let Some(val) = extra_args.get(idx) else {
-            return Err(RunError::config(format!(
-                "Task '{task_name}' missing required parameter '{param_name}' (position {}).",
-                idx + 1
-            )));
+    for (idx, param) in params.iter().enumerate() {
+        let val = match extra_args.get(idx).cloned().or_else(|| param.default.clone()) {
+            Some(v) => v,
+            None if !param.required => String::new(),
+            None => {
+                return Err(RunError::config(tf(
+                    "core-proj-task-missing-param",
+                    &[
+                        ("task", FluentValue::from(task_name)),
+                        ("param", FluentValue::from(param.name.as_str())),
+                        ("pos", FluentValue::from((idx + 1).to_string())),
+                    ],
+                )));
+            }
         };
-        var_ctx.insert(param_name.clone(), val.clone());
-        var_ctx.insert(format!("args.{param_name}"), val.clone());
-        var_ctx.insert(format!("vars.{param_name}"), val.clone());
+
+        if !param.choices.is_empty() && !param.choices.iter().any(|c| c == &val) {
+            return Err(RunError::config(tf(
+                "core-proj-task-invalid-choice",
+                &[
+                    ("task", FluentValue::from(task_name)),
+                    ("param", FluentValue::from(param.name.as_str())),
+                    ("val", FluentValue::from(val.as_str())),
+                    ("choices", FluentValue::from(param.choices.join(", "))),
+                ],
+            )));
+        }
+
+        if let Some(ref kind) = param.arg_type {
+            let valid = match kind.as_str() {
+                "string" => true,
+                "int" => val.parse::<i64>().is_ok(),
+                "float" => val.parse::<f64>().is_ok_and(f64::is_finite),
+                "bool" => matches!(
+                    val.to_ascii_lowercase().as_str(),
+                    "true" | "false" | "1" | "0" | "yes" | "no"
+                ),
+                _ => false,
+            };
+            if !valid {
+                return Err(RunError::config(tf(
+                    "core-proj-task-invalid-type",
+                    &[
+                        ("task", FluentValue::from(task_name)),
+                        ("param", FluentValue::from(param.name.as_str())),
+                        ("kind", FluentValue::from(kind.as_str())),
+                        ("val", FluentValue::from(val.as_str())),
+                    ],
+                )));
+            }
+        }
+
+        var_ctx.insert(param.name.clone(), val.clone());
+        var_ctx.insert(format!("args.{}", param.name), val.clone());
+        var_ctx.insert(format!("vars.{}", param.name), val);
     }
 
     if extra_args.is_empty() {
@@ -553,9 +954,11 @@ fn populate_arg_vars(
         if (1..=extra_args.len()).any(|i| cmd.contains(&format!("{{{i}}}"))) {
             return true;
         }
-        params
-            .iter()
-            .any(|p| cmd.contains(&format!("{{{p}}}")) || cmd.contains(&format!("{{vars.{p}}}")))
+        params.iter().any(|p| {
+            cmd.contains(&format!("{{{}}}", p.name))
+                || cmd.contains(&format!("{{vars.{}}}", p.name))
+                || cmd.contains(&format!("{{args.{}}}", p.name))
+        })
     });
 
     Ok(!references_args)
@@ -585,6 +988,7 @@ fn compute_task_fingerprint(
     table: &TaskTable,
     var_ctx: &HashMap<String, String>,
     resolved_cmds: &[String],
+    resolved_env: &std::collections::BTreeMap<String, String>,
     cwd: &Path,
 ) -> Result<TaskFingerprint, RunError> {
     let mut generates_exist = true;
@@ -608,6 +1012,12 @@ fn compute_task_fingerprint(
     let mut hasher = Sha256::new();
     for cmd in resolved_cmds {
         hasher.update(cmd.as_bytes());
+        hasher.update(b"\0");
+    }
+    for (k, v) in resolved_env {
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
         hasher.update(b"\0");
     }
     for path in &source_files {
@@ -650,11 +1060,34 @@ fn collect_glob_matches(root: &Path, pattern: &str) -> Vec<PathBuf> {
         return if candidate.exists() { vec![candidate] } else { Vec::new() };
     }
 
-    let Ok(re) = compile_glob(pattern, !cfg!(windows)) else {
+    let norm_pat = pattern.replace('\\', "/");
+    let Ok(re) = compile_glob(&norm_pat, !cfg!(windows)) else {
         return Vec::new();
     };
+
+    // Walk from the longest literal directory prefix before the first glob wildcard
+    // so patterns like `target/release/*.dylib` scan only `target/release`.
+    let pat_components: Vec<&str> = norm_pat.split('/').collect();
+    let mut walk_root = root.to_path_buf();
+    for seg in &pat_components {
+        if has_glob_wildcard(seg) {
+            break;
+        }
+        if !seg.is_empty() && *seg != "." {
+            let next = walk_root.join(seg);
+            if next.is_dir() {
+                walk_root = next;
+            } else {
+                break;
+            }
+        }
+    }
+    let skip_target = !pat_components.contains(&"target");
+    let skip_node_modules = !pat_components.contains(&"node_modules");
+    let skip_dot_build = !pat_components.contains(&".build");
+
     let mut matches = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![walk_root];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -667,9 +1100,15 @@ fn collect_glob_matches(root: &Path, pattern: &str) -> Vec<PathBuf> {
                 .to_string_lossy()
                 .replace('\\', "/");
             if path.is_dir() {
-                if entry.file_name() != ".git" && entry.file_name() != "target" {
-                    stack.push(path);
+                let fname = entry.file_name();
+                if fname == ".git"
+                    || (skip_target && fname == "target")
+                    || (skip_node_modules && fname == "node_modules")
+                    || (skip_dot_build && fname == ".build")
+                {
+                    continue;
                 }
+                stack.push(path);
             } else if re.is_match(&rel) {
                 matches.push(path);
             }
@@ -797,21 +1236,25 @@ impl ProjectRunner {
             .as_deref()
             .map(|s| VariableSubstitutor::substitute_string(s, &var_ctx, true));
 
+        let mut dummy_out = String::new();
+        let mut dummy_err = String::new();
+        let mut dummy_mem = None;
         match (build_step, run_step_cmd, command_step) {
             (Some(build_cmd), Some(run_cmd), _) if !build_cmd.is_empty() && !run_cmd.is_empty() => {
-                if !run_step(&build_cmd, extra_flags, runner, true)? {
+                if !run_step(&build_cmd, extra_flags, runner, true, &mut dummy_out, &mut dummy_err, &mut dummy_mem)? {
                     return Ok(false);
                 }
-                run_step(&run_cmd, run_args, runner, false)
+                run_step(&run_cmd, run_args, runner, false, &mut dummy_out, &mut dummy_err, &mut dummy_mem)
             }
             (_, _, Some(cmd)) if !cmd.is_empty() => {
                 let mut combined = Vec::with_capacity(extra_flags.len() + run_args.len());
                 combined.extend(extra_flags.iter().cloned());
                 combined.extend(run_args.iter().cloned());
-                run_step(&cmd, &combined, runner, false)
+                run_step(&cmd, &combined, runner, false, &mut dummy_out, &mut dummy_err, &mut dummy_mem)
             }
-            _ => Err(RunError::config(format!(
-                "Project '{proj_name}' must define 'command' or both 'build' and 'run'."
+            _ => Err(RunError::config(tf(
+                "core-proj-missing-cmds",
+                &[("name", FluentValue::from(proj_name))],
             ))),
         }
     }
@@ -1030,6 +1473,7 @@ mod tests {
                     captured_stdout: String::new(),
                     elapsed_secs: 0.01,
                     memory_bytes: None,
+                    ..Default::default()
                 })
             });
         mock2
@@ -1042,6 +1486,7 @@ mod tests {
                     captured_stdout: String::new(),
                     elapsed_secs: 0.01,
                     memory_bytes: None,
+                    ..Default::default()
                 })
             });
         base.set_executor(Arc::new(mock2));

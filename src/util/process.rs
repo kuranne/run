@@ -23,6 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::util::env::PackageMetadata;
+use crate::util::i18n::t;
 use crate::model::error::RunError;
 
 /// Target operating system classification for normalizing `rusage::ru_maxrss` units.
@@ -516,7 +517,7 @@ impl MonitoredChild {
                 }
                 Err(errno) if errno == libc::EINTR && options == 0 => {
                     if is_interrupted() {
-                        return Err(RunError::execution("Interrupted by signal"));
+                        return Err(RunError::execution(t("err-process-interrupted")));
                     }
                     continue;
                 }
@@ -571,7 +572,7 @@ impl MonitoredChild {
         #[cfg(unix)]
         let status = self
             .reap_unix(0)?
-            .ok_or_else(|| RunError::execution("Blocking wait4 returned without status"))?;
+            .ok_or_else(|| RunError::execution(t("err-process-wait4-empty")))?;
 
         #[cfg(not(unix))]
         let status = {
@@ -714,7 +715,7 @@ impl MonitoredChild {
                 let grace =
                     Duration::from_millis(PackageMetadata::get().limits.kill_grace_period_ms);
                 self.kill_process_tree(DEFAULT_SIGTERM, grace);
-                return Err(RunError::execution("Interrupted by signal"));
+                return Err(RunError::execution(t("err-process-interrupted")));
             }
 
             if let Some(mem_limit) = mem_limit_bytes

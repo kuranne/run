@@ -82,9 +82,16 @@ _run() {
         '--plain[Force classic tag output]' \
         '--tui[Launch interactive workspace TUI dashboard]' \
         '--json[Emit machine-readable JSON report]' \
+        '--jsonl[Stream newline-delimited JSON progress events]' \
+        '--compact[Emit compact single-line JSON or JSONL output]' \
         '--json-schema[Print JSON Schema for --json and exit]' \
         '--mcp[Start MCP stdio server for AI agents]' \
         '--mcp-root[Confine --mcp paths to directory]:directory:_files -/' \
+        '--listen[Listen for Competitive Companion problem payload]:port:' \
+        '--locale[Override UI message locale (e.g. en)]:locale:' \
+        '--parallel[Run ready task DAG stages in parallel]' \
+        '--no-parallel[Force sequential execution of task DAG stages]' \
+        '--task[Explicitly invoke a named task from Run.toml]:task:_run_tasks' \
         '--bench[Micro-benchmark target for N iterations]:runs:' \
         '--warmup[Warmup iterations before --bench]:warmup:' \
         '--stress[Differential stress test against generator and brute-force]:generator:_files' \
@@ -97,6 +104,7 @@ _run() {
         '--cache-stats[Display build cache statistics]' \
         '--cache-gc[Prune expired or LRU-overflow cache entries]' \
         '--max-output[Cap captured stdout/stderr bytes in --json]:size:' \
+        '--max-output-chars[Cap output field length in characters]:chars:' \
         '(-e --eval)'{-e,--eval}'[Evaluate inline code snippet]:code:' \
         '--lang[Language for -e/--eval]:lang:(c cpp rs py go js sh)' \
         '--repl[Start interactive compile-and-eval REPL]:lang:(c cpp rs py go js sh)' \
@@ -123,12 +131,17 @@ const BASH_COMPLETION: &str = r#"_run_complete() {
     local cur prev words cword
     _init_completion || return
 
-    local opts="-w --watch -f --force -d --dry-run -t --time -M --mem --memory -q --quiet -v -vv --verbose -i --stdin --stdin-file --stdin-text --expect --test-dir --filter --debug --gdb --lldb --valgrind --timeout --mem-limit --env --argument -m --multi -p --preset -j --jobs -B --build-only --no-run --asan --tsan --sanitize -L --all --flags --compiler --out-dir --keep --no-cache --new --template -l --list --doctor --init --directory --cwd --clean --no-color --plain --tui --json --json-schema --mcp --mcp-root --bench --warmup --stress --runs --seed --checker --cmp --interactive --compare --cache-stats --cache-gc --max-output -e --eval --lang --repl --unsafe --completion -V --version -h --help"
+    local opts="-w --watch -f --force -d --dry-run -t --time -M --mem --memory -q --quiet -v -vv --verbose -i --stdin --stdin-file --stdin-text --expect --test-dir --filter --debug --gdb --lldb --valgrind --timeout --mem-limit --env --argument -m --multi -p --preset -j --jobs --parallel --no-parallel --task -B --build-only --no-run --asan --tsan --sanitize -L --all --flags --compiler --out-dir --keep --no-cache --new --template -l --list --doctor --init --directory --cwd --clean --no-color --plain --tui --json --jsonl --compact --json-schema --mcp --mcp-root --listen --locale --bench --warmup --stress --runs --seed --checker --cmp --interactive --compare --cache-stats --cache-gc --max-output --max-output-chars -e --eval --lang --repl --unsafe --completion -V --version -h --help"
 
     case "$prev" in
         -p|--preset)
             local presets=$(run --_complete presets 2>/dev/null)
             COMPREPLY=($(compgen -W "$presets" -- "$cur"))
+            return 0
+            ;;
+        --task)
+            local tasks=$(run --_complete tasks 2>/dev/null)
+            COMPREPLY=($(compgen -W "$tasks" -- "$cur"))
             return 0
             ;;
         --template)
@@ -222,9 +235,16 @@ complete -c run -l no-color -d "Disable ANSI color codes"
 complete -c run -l plain -d "Force classic tag output"
 complete -c run -l tui -d "Launch interactive workspace TUI dashboard"
 complete -c run -l json -d "Emit machine-readable JSON report"
+complete -c run -l jsonl -d "Stream newline-delimited JSON progress events"
+complete -c run -l compact -d "Emit compact single-line JSON or JSONL output"
 complete -c run -l json-schema -d "Print JSON Schema for --json and exit"
 complete -c run -l mcp -d "Start MCP stdio server for AI agents"
 complete -c run -l mcp-root -a "(__fish_complete_directories)" -d "Confine --mcp paths to directory"
+complete -c run -l listen -r -d "Listen for Competitive Companion payload"
+complete -c run -l locale -r -d "Override UI message locale"
+complete -c run -l parallel -d "Run ready task DAG stages in parallel"
+complete -c run -l no-parallel -d "Force sequential execution of task DAG stages"
+complete -c run -l task -x -a "(__fish_run_tasks)" -d "Explicitly invoke a named task from Run.toml"
 complete -c run -l bench -r -d "Micro-benchmark target for N iterations"
 complete -c run -l warmup -r -d "Warmup iterations before --bench"
 complete -c run -l stress -r -d "Differential stress test against generator and brute-force"
@@ -237,6 +257,7 @@ complete -c run -l compare -r -d "Compare target against another target"
 complete -c run -l cache-stats -d "Display build cache statistics"
 complete -c run -l cache-gc -d "Prune expired or LRU-overflow cache entries"
 complete -c run -l max-output -r -d "Cap captured output bytes in --json"
+complete -c run -l max-output-chars -r -d "Cap output field length in characters"
 complete -c run -s e -l eval -r -d "Evaluate inline code snippet"
 complete -c run -l lang -r -a "c cpp rs py go js sh" -d "Language for -e/--eval"
 complete -c run -l repl -r -a "c cpp rs py go js sh" -d "Interactive compile-and-eval REPL"
@@ -274,7 +295,7 @@ const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -Comma
         '--argument',
         '-m', '--multi',
         '-p', '--preset',
-        '-j', '--jobs',
+        '-j', '--jobs', '--parallel', '--no-parallel', '--task',
         '-B', '--build-only', '--no-run',
         '--asan',
         '--tsan',
@@ -292,11 +313,11 @@ const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -Comma
         '--directory', '--cwd',
         '--clean',
         '-l', '--list',
-        '--no-color', '--plain', '--tui', '--json', '--json-schema',
-        '--mcp', '--mcp-root',
+        '--no-color', '--plain', '--tui', '--json', '--jsonl', '--compact', '--json-schema',
+        '--mcp', '--mcp-root', '--listen', '--locale',
         '--bench', '--warmup', '--stress', '--runs', '--seed', '--checker',
         '--cmp', '--interactive', '--compare',
-        '--cache-stats', '--cache-gc', '--max-output',
+        '--cache-stats', '--cache-gc', '--max-output', '--max-output-chars',
         '-e', '--eval', '--lang', '--repl',
         '--unsafe',
         '--completion',
@@ -311,6 +332,14 @@ const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -Comma
         $presets = (run --_complete presets 2>$null) -split ' '
         $presets | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
             [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+        }
+        return
+    }
+
+    if ($prev -eq '--task') {
+        $tasks = (run --_complete tasks 2>$null) -split ' '
+        $tasks | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', "Task: $_")
         }
         return
     }
@@ -452,23 +481,47 @@ mod tests {
     /// Port of `dev:tests/test_completion.py::test_generate_completion_scripts`.
     #[test]
     fn test_generate_completion_scripts() {
+        let new_flags = [
+            "--jsonl",
+            "--compact",
+            "--task",
+            "--parallel",
+            "--no-parallel",
+            "--listen",
+            "--locale",
+            "--max-output-chars",
+        ];
+
         let zsh = CompletionGenerator::generate("zsh").expect("zsh");
         assert!(zsh.contains("#compdef run"));
         assert!(zsh.contains("compdef _run run"));
         assert!(zsh.contains("_run_presets"));
         assert!(zsh.contains("_run_tasks"));
         assert!(zsh.contains("--build-only"));
+        for flag in new_flags {
+            assert!(zsh.contains(flag), "zsh missing {flag}");
+        }
 
         let bash = CompletionGenerator::generate("bash").expect("bash");
         assert!(bash.contains("complete -F _run_complete run"));
         assert!(bash.contains("--preset"));
+        for flag in new_flags {
+            assert!(bash.contains(flag), "bash missing {flag}");
+        }
 
         let fish = CompletionGenerator::generate("fish").expect("fish");
         assert!(fish.contains("complete -c run"));
         assert!(fish.contains("__fish_run_presets"));
+        for flag in new_flags {
+            let needle = flag.trim_start_matches('-');
+            assert!(fish.contains(needle), "fish missing {flag}");
+        }
 
         let ps = CompletionGenerator::generate("powershell").expect("powershell");
         assert!(ps.contains("Register-ArgumentCompleter"));
+        for flag in new_flags {
+            assert!(ps.contains(flag), "powershell missing {flag}");
+        }
         let pwsh = CompletionGenerator::generate("pwsh").expect("pwsh");
         assert_eq!(pwsh, ps);
 

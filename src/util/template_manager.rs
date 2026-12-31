@@ -17,8 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use crate::util::config::{Config, TemplateConfig, TemplateFileEntry, TemplateTable};
 use crate::model::error::RunError;
+use crate::util::config::{Config, TemplateConfig, TemplateFileEntry, TemplateTable};
+use crate::util::i18n::{tf, FluentValue};
 use crate::util::output::{Printer, TagColor};
 
 /// Embedded `Cargo.toml` used to parse `[package.metadata.run.templates]` defaults.
@@ -157,9 +158,9 @@ fn lexical_normalize(path: &Path) -> Result<PathBuf, RunError> {
             }
             Component::ParentDir => {
                 if normal_depth == 0 {
-                    return Err(RunError::config(format!(
-                        "Path traversal detected: '{}' escapes root (outside base directory).",
-                        path.display()
+                    return Err(RunError::config(tf(
+                        "cli-tmpl-escape-root",
+                        &[("path", FluentValue::from(path.display().to_string()))],
                     )));
                 }
                 out.pop();
@@ -183,9 +184,9 @@ fn resolve_normalized_with_symlinks(normalized: &Path, depth: usize) -> Result<P
             Component::RootDir => current.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                return Err(RunError::config(format!(
-                    "Path traversal detected: unexpected parent segment in '{}'.",
-                    normalized.display()
+                return Err(RunError::config(tf(
+                    "cli-tmpl-parent-segment",
+                    &[("path", FluentValue::from(normalized.display().to_string()))],
                 )));
             }
             Component::Normal(seg) => {
@@ -193,9 +194,9 @@ fn resolve_normalized_with_symlinks(normalized: &Path, depth: usize) -> Result<P
                 match fs::symlink_metadata(&current) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         if depth >= MAX_SYMLINK_DEPTH {
-                            return Err(RunError::config(format!(
-                                "Too many levels of symbolic links resolving '{}'.",
-                                normalized.display()
+                            return Err(RunError::config(tf(
+                                "cli-tmpl-too-many-symlinks",
+                                &[("path", FluentValue::from(normalized.display().to_string()))],
                             )));
                         }
                         let link_target = fs::read_link(&current).map_err(RunError::Io)?;
@@ -280,14 +281,15 @@ fn load_content_or_file(
         let (resolved_base, resolved_file) =
             resolve_contained_path(Path::new(raw_path), base_dir)?;
         if !resolved_file.starts_with(&resolved_base) {
-            return Err(RunError::config(format!(
-                "Template file '{raw_path}' resolves outside base directory."
+            return Err(RunError::config(tf(
+                "cli-tmpl-outside-base",
+                &[("path", FluentValue::from(raw_path))],
             )));
         }
         if !resolved_file.exists() {
-            return Err(RunError::config(format!(
-                "Template file not found: {}",
-                resolved_file.display()
+            return Err(RunError::config(tf(
+                "cli-tmpl-file-not-found",
+                &[("path", FluentValue::from(resolved_file.display().to_string()))],
             )));
         }
         let text = fs::read_to_string(&resolved_file).map_err(RunError::Io)?;
@@ -385,9 +387,12 @@ impl TemplateManager {
         let (resolved_base, target_resolved) = resolve_contained_path(target, base_input)?;
 
         if !target_resolved.starts_with(&resolved_base) {
-            return Err(RunError::config(format!(
-                "Path traversal detected in target '{target_name}'. Destination must be inside current working directory '{}'.",
-                resolved_base.display()
+            return Err(RunError::config(tf(
+                "cli-tmpl-target-traversal",
+                &[
+                    ("target", FluentValue::from(target_name)),
+                    ("base", FluentValue::from(resolved_base.display().to_string())),
+                ],
             )));
         }
 
@@ -411,8 +416,9 @@ impl TemplateManager {
                 if let Some(body) = builtins.get(&ext) {
                     ResolvedTemplate::Inline(body.as_str())
                 } else {
-                    Printer::global().error(&format!(
-                        "Template '{tname}' not found in Run.toml or built-in templates."
+                    Printer::global().error(&tf(
+                        "cli-tmpl-not-found",
+                        &[("name", FluentValue::from(tname))],
                     ));
                     return Ok(false);
                 }
@@ -447,8 +453,9 @@ impl TemplateManager {
                     TemplateConfig::Table(tbl) => ResolvedTemplate::Table(tbl),
                 }
             } else {
-                Printer::global().error(&format!(
-                    "Cannot infer template for '{target_name}'. Specify --template <name>."
+                Printer::global().error(&tf(
+                    "cli-tmpl-cannot-infer",
+                    &[("target", FluentValue::from(target_name))],
                 ));
                 return Ok(false);
             }
@@ -475,16 +482,18 @@ impl TemplateManager {
                 let (resolved_dest_dir, file_dest) =
                     resolve_contained_path(Path::new(&entry.name), &dest_dir)?;
                 if !file_dest.starts_with(&resolved_dest_dir) {
-                    return Err(RunError::config(format!(
-                        "Path traversal detected in template file entry '{}'. Destination must be inside '{}'.",
-                        entry.name,
-                        dest_dir.display()
+                    return Err(RunError::config(tf(
+                        "cli-tmpl-entry-traversal",
+                        &[
+                            ("entry", FluentValue::from(entry.name.as_str())),
+                            ("dest", FluentValue::from(dest_dir.display().to_string())),
+                        ],
                     )));
                 }
                 if !force && file_dest.exists() {
-                    Printer::global().error(&format!(
-                        "File '{}' already exists. Use -f / --force to overwrite.",
-                        file_dest.display()
+                    Printer::global().error(&tf(
+                        "cli-tmpl-file-exists",
+                        &[("path", FluentValue::from(file_dest.display().to_string()))],
                     ));
                     return Ok(false);
                 }
@@ -501,7 +510,10 @@ impl TemplateManager {
                 fs::write(&file_dest, rendered).map_err(RunError::Io)?;
                 Printer::global().action(
                     "CREATE",
-                    &format!("Generated {}", file_dest.display()),
+                    &tf(
+                        "cli-tmpl-generated",
+                        &[("path", FluentValue::from(file_dest.display().to_string()))],
+                    ),
                     TagColor::Green,
                 );
             }
@@ -513,17 +525,17 @@ impl TemplateManager {
             ResolvedTemplate::Table(tbl) => Self::load_table_content(tbl, &resolved_base)?,
         };
         let Some(raw) = raw_content else {
-            Printer::global().error(&format!(
-                "Could not load template content for '{}'.",
-                template_name.unwrap_or(target_name)
+            Printer::global().error(&tf(
+                "cli-tmpl-load-failed",
+                &[("name", FluentValue::from(template_name.unwrap_or(target_name)))],
             ));
             return Ok(false);
         };
 
         if target_resolved.exists() && !force {
-            Printer::global().error(&format!(
-                "File '{}' already exists. Use -f / --force to overwrite.",
-                target_resolved.display()
+            Printer::global().error(&tf(
+                "cli-tmpl-file-exists",
+                &[("path", FluentValue::from(target_resolved.display().to_string()))],
             ));
             return Ok(false);
         }
@@ -535,7 +547,10 @@ impl TemplateManager {
         fs::write(&target_resolved, interpolated).map_err(RunError::Io)?;
         Printer::global().action(
             "CREATE",
-            &format!("Generated {}", target_resolved.display()),
+            &tf(
+                "cli-tmpl-generated",
+                &[("path", FluentValue::from(target_resolved.display().to_string()))],
+            ),
             TagColor::Green,
         );
         Ok(true)

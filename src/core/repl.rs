@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::core::engine::CompilerRunner;
 use crate::model::error::RunError;
+use crate::util::i18n::{tf, FluentValue};
 
 /// Resolve a language identifier (e.g. `c`, `cpp`, `rs`, `py`, `go`, `js`, `sh`) to its file extension.
 pub fn lang_to_extension(lang: &str) -> Result<&'static str, RunError> {
@@ -18,8 +19,9 @@ pub fn lang_to_extension(lang: &str) -> Result<&'static str, RunError> {
         "go" | "golang" => Ok("go"),
         "js" | "node" | "javascript" => Ok("js"),
         "sh" | "bash" | "shell" => Ok("sh"),
-        other => Err(RunError::config(format!(
-            "Unsupported --lang/--repl language '{other}'. Supported: c, cpp, rs, py, go, js, sh."
+        other => Err(RunError::config(tf(
+            "core-repl-unsupported-lang",
+            &[("lang", FluentValue::from(other))],
         ))),
     }
 }

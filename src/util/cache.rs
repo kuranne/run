@@ -20,8 +20,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::util::env::PackageMetadata;
 use crate::model::error::RunError;
+use crate::util::env::PackageMetadata;
+use crate::util::i18n::t;
 use crate::util::output::Printer;
 
 /// Cached compilation entry stored in `cache.json`.
@@ -268,9 +269,7 @@ fn default_cache_base_dir() -> Result<PathBuf, RunError> {
         std::env::var_os("HOME").as_deref(),
     );
 
-    resolved.ok_or_else(|| {
-        RunError::config("Unable to determine user cache directory from environment")
-    })
+    resolved.ok_or_else(|| RunError::config(t("err-cache-no-user-dir")))
 }
 
 /// Return `true` if `path` has an extension in `exts` (case-insensitive).
@@ -351,12 +350,12 @@ impl CacheManager {
             Ok(content) => match serde_json::from_str::<BTreeMap<String, CacheEntry>>(&content) {
                 Ok(map) => map,
                 Err(_) => {
-                    Printer::global().warning("Failed to load cache, starting fresh.");
+                    Printer::global().warning(&t("err-cache-load-failed"));
                     BTreeMap::new()
                 }
             },
             Err(_) => {
-                Printer::global().warning("Failed to load cache, starting fresh.");
+                Printer::global().warning(&t("err-cache-load-failed"));
                 BTreeMap::new()
             }
         }

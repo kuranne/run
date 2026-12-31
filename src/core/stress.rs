@@ -13,7 +13,8 @@ use crate::core::engine::CompilerRunner;
 use crate::core::test_runner::TestcasesRunner;
 use crate::model::error::RunError;
 use crate::model::options::UiMode;
-use crate::util::output::{emit_tui_event, Printer, TagColor, UiEvent, Verbosity};
+use crate::util::i18n::{t, tf, FluentValue};
+use crate::util::output::{emit_tui_event, TagColor, UiEvent};
 use crate::util::spinner::ProgressBar;
 
 /// Configuration for a `--stress` differential fuzzing session.
@@ -131,50 +132,61 @@ impl StressRunner {
         cfg: &StressConfig,
     ) -> bool {
         if sol_files.is_empty() {
-            runner.printer.error("No solution file provided for --stress.");
+            runner.printer.error(&t("core-stress-no-sol"));
             return false;
         }
         if !cfg.gen_path.is_file() {
-            runner.printer.error(&format!(
-                "Generator file not found: {}",
-                cfg.gen_path.display()
+            runner.printer.error(&tf(
+                "core-stress-gen-missing",
+                &[("path", FluentValue::from(cfg.gen_path.display().to_string()))],
             ));
             return false;
         }
         if !cfg.brute_path.is_file() {
-            runner.printer.error(&format!(
-                "Brute/reference file not found: {}",
-                cfg.brute_path.display()
+            runner.printer.error(&tf(
+                "core-stress-brute-missing",
+                &[("path", FluentValue::from(cfg.brute_path.display().to_string()))],
             ));
             return false;
         }
         if let Some(ref chk) = cfg.checker_path
             && !chk.is_file()
         {
-            runner
-                .printer
-                .error(&format!("Checker file not found: {}", chk.display()));
+            runner.printer.error(&tf(
+                "core-stress-checker-missing",
+                &[("path", FluentValue::from(chk.display().to_string()))],
+            ));
             return false;
         }
 
         let runs = cfg.runs.max(1);
-        runner.printer.info(&format!(
-            "Preparing stress test targets ({runs} runs, seed {}..={})",
-            cfg.start_seed,
-            cfg.start_seed + (runs as u64) - 1
+        let end_seed = cfg.start_seed + (runs as u64) - 1;
+        runner.printer.info(&tf(
+            "core-stress-preparing",
+            &[
+                ("runs", FluentValue::from(runs.to_string())),
+                ("start", FluentValue::from(cfg.start_seed.to_string())),
+                ("end", FluentValue::from(end_seed.to_string())),
+            ],
         ));
 
         let sol_target = match Self::prepare_target(runner, sol_files, is_multi) {
             Ok(t) => t,
             Err(msg) => {
-                runner.printer.error(&format!("Solution build failed: {msg}"));
+                runner.printer.error(&tf(
+                    "core-stress-sol-build-failed",
+                    &[("msg", FluentValue::from(msg))],
+                ));
                 return false;
             }
         };
         let gen_target = match Self::prepare_target(runner, std::slice::from_ref(&cfg.gen_path), false) {
             Ok(t) => t,
             Err(msg) => {
-                runner.printer.error(&format!("Generator build failed: {msg}"));
+                runner.printer.error(&tf(
+                    "core-stress-gen-build-failed",
+                    &[("msg", FluentValue::from(msg))],
+                ));
                 return false;
             }
         };
@@ -182,7 +194,10 @@ impl StressRunner {
             match Self::prepare_target(runner, std::slice::from_ref(&cfg.brute_path), false) {
                 Ok(t) => t,
                 Err(msg) => {
-                    runner.printer.error(&format!("Brute build failed: {msg}"));
+                    runner.printer.error(&tf(
+                        "core-stress-brute-build-failed",
+                        &[("msg", FluentValue::from(msg))],
+                    ));
                     return false;
                 }
             };
@@ -190,7 +205,10 @@ impl StressRunner {
             Some(chk) => match Self::prepare_target(runner, std::slice::from_ref(chk), false) {
                 Ok(t) => Some(t),
                 Err(msg) => {
-                    runner.printer.error(&format!("Checker build failed: {msg}"));
+                    runner.printer.error(&tf(
+                        "core-stress-checker-build-failed",
+                        &[("msg", FluentValue::from(msg))],
+                    ));
                     return false;
                 }
             },
@@ -200,33 +218,27 @@ impl StressRunner {
         // Snapshot runner state restored unconditionally after stress loop.
         let orig_stdin = runner.base.options.stdin.take();
         let orig_expect = runner.base.options.expect.take();
-        let orig_quiet = runner.base.options.quiet;
         let orig_time = runner.base.options.time;
         let orig_mem = runner.base.options.memory;
         let orig_env = runner.base.options.env.clone();
         let orig_buffered = runner.base.buffered_stdin().map(|b| b.to_vec());
-        let orig_silent = runner.base.capture_silent;
-        let orig_printer = runner.printer;
-        let orig_base_printer = runner.base.printer;
 
-        let quiet_printer = Printer::with_ui_mode(
-            Verbosity::Quiet,
-            orig_printer.colors(),
-            orig_printer.ui_mode(),
-        );
-        runner.base.options.quiet = true;
         runner.base.options.time = false;
         runner.base.options.memory = false;
-        runner.base.capture_silent = true;
-        runner.printer = quiet_printer;
-        runner.base.printer = quiet_printer;
 
-        let progress = ProgressBar::new(orig_printer, runs);
-        let mut all_passed = true;
+        let progress = ProgressBar::new(runner.printer, runs);
+        let all_passed = runner.with_quiet_capture(true, true, true, |runner, orig_printer| {
+            let mut all_passed = true;
 
         for idx in 0..runs {
             let seed = cfg.start_seed + idx as u64;
-            progress.update(idx + 1, &format!("seed {seed}"));
+            progress.update(
+                idx + 1,
+                &tf(
+                    "core-stress-seed-label",
+                    &[("seed", FluentValue::from(seed.to_string()))],
+                ),
+            );
 
             // 1. Run generator with `argv[1] = seed` and `RUN_SEED=<seed>`.
             runner.base.options.stdin = None;
@@ -239,18 +251,25 @@ impl StressRunner {
                 Ok((true, out)) => out,
                 Ok((false, _)) => {
                     progress.clear();
-                    orig_printer.error(&format!(
-                        "Generator failed on iteration #{} (seed {seed})",
-                        idx + 1
+                    orig_printer.error(&tf(
+                        "core-stress-gen-failed",
+                        &[
+                            ("iter", FluentValue::from((idx + 1).to_string())),
+                            ("seed", FluentValue::from(seed.to_string())),
+                        ],
                     ));
                     all_passed = false;
                     break;
                 }
                 Err(err) => {
                     progress.clear();
-                    orig_printer.error(&format!(
-                        "Generator error on iteration #{} (seed {seed}): {err}",
-                        idx + 1
+                    orig_printer.error(&tf(
+                        "core-stress-gen-error",
+                        &[
+                            ("iter", FluentValue::from((idx + 1).to_string())),
+                            ("seed", FluentValue::from(seed.to_string())),
+                            ("err", FluentValue::from(err.to_string())),
+                        ],
                     ));
                     all_passed = false;
                     break;
@@ -269,10 +288,13 @@ impl StressRunner {
                 Ok((false, out)) => {
                     progress.clear();
                     let _ = Self::save_counterexample(&cfg.save_dir, &gen_input, &out, "");
-                    orig_printer.error(&format!(
-                        "Brute/reference failed on iteration #{} (seed {seed}). Saved fail.in in {}",
-                        idx + 1,
-                        cfg.save_dir.display()
+                    orig_printer.error(&tf(
+                        "core-stress-brute-failed",
+                        &[
+                            ("iter", FluentValue::from((idx + 1).to_string())),
+                            ("seed", FluentValue::from(seed.to_string())),
+                            ("dir", FluentValue::from(cfg.save_dir.display().to_string())),
+                        ],
                     ));
                     all_passed = false;
                     break;
@@ -280,9 +302,13 @@ impl StressRunner {
                 Err(err) => {
                     progress.clear();
                     let _ = Self::save_counterexample(&cfg.save_dir, &gen_input, "", "");
-                    orig_printer.error(&format!(
-                        "Brute/reference error on iteration #{} (seed {seed}): {err}",
-                        idx + 1
+                    orig_printer.error(&tf(
+                        "core-stress-brute-error",
+                        &[
+                            ("iter", FluentValue::from((idx + 1).to_string())),
+                            ("seed", FluentValue::from(seed.to_string())),
+                            ("err", FluentValue::from(err.to_string())),
+                        ],
                     ));
                     all_passed = false;
                     break;
@@ -302,10 +328,13 @@ impl StressRunner {
                     let _ = Self::save_counterexample(&cfg.save_dir, &gen_input, &brute_out, &out);
                     orig_printer.status(
                         "FAIL",
-                        &format!(
-                            "Solution exited non-zero on iteration #{} (seed {seed}). Saved fail.in, expected.out, actual.out in {}",
-                            idx + 1,
-                            cfg.save_dir.display()
+                        &tf(
+                            "core-stress-sol-nonzero",
+                            &[
+                                ("iter", FluentValue::from((idx + 1).to_string())),
+                                ("seed", FluentValue::from(seed.to_string())),
+                                ("dir", FluentValue::from(cfg.save_dir.display().to_string())),
+                            ],
                         ),
                         TagColor::Red,
                     );
@@ -317,10 +346,14 @@ impl StressRunner {
                     let _ = Self::save_counterexample(&cfg.save_dir, &gen_input, &brute_out, "");
                     orig_printer.status(
                         "FAIL",
-                        &format!(
-                            "Solution failed on iteration #{} (seed {seed}): {err}. Saved fail.in in {}",
-                            idx + 1,
-                            cfg.save_dir.display()
+                        &tf(
+                            "core-stress-sol-error",
+                            &[
+                                ("iter", FluentValue::from((idx + 1).to_string())),
+                                ("seed", FluentValue::from(seed.to_string())),
+                                ("err", FluentValue::from(err.to_string())),
+                                ("dir", FluentValue::from(cfg.save_dir.display().to_string())),
+                            ],
                         ),
                         TagColor::Red,
                     );
@@ -365,10 +398,13 @@ impl StressRunner {
                 let saved = Self::save_counterexample(&cfg.save_dir, &gen_input, &brute_out, &sol_out).ok();
                 orig_printer.status(
                     "FAIL",
-                    &format!(
-                        "Mismatch on iteration #{} (seed {seed}). Saved fail.in, expected.out, actual.out in {}",
-                        idx + 1,
-                        cfg.save_dir.display()
+                    &tf(
+                        "core-stress-mismatch",
+                        &[
+                            ("iter", FluentValue::from((idx + 1).to_string())),
+                            ("seed", FluentValue::from(seed.to_string())),
+                            ("dir", FluentValue::from(cfg.save_dir.display().to_string())),
+                        ],
                     ),
                     TagColor::Red,
                 );
@@ -388,17 +424,16 @@ impl StressRunner {
             }
         }
 
+            all_passed
+        });
+
         // Restore runner state unconditionally.
         runner.base.options.stdin = orig_stdin;
         runner.base.options.expect = orig_expect;
-        runner.base.options.quiet = orig_quiet;
         runner.base.options.time = orig_time;
         runner.base.options.memory = orig_mem;
         runner.base.options.env = orig_env;
         runner.base.set_buffered_stdin(orig_buffered);
-        runner.base.capture_silent = orig_silent;
-        runner.printer = orig_printer;
-        runner.base.printer = orig_base_printer;
 
         if all_passed {
             emit_tui_event(UiEvent::StressResult {
@@ -416,10 +451,13 @@ impl StressRunner {
             } else {
                 runner.printer.status(
                     "PASS",
-                    &format!(
-                        "All {runs} stress tests passed (seeds {}..={})",
-                        cfg.start_seed,
-                        cfg.start_seed + (runs as u64) - 1
+                    &tf(
+                        "core-stress-all-passed",
+                        &[
+                            ("runs", FluentValue::from(runs.to_string())),
+                            ("start", FluentValue::from(cfg.start_seed.to_string())),
+                            ("end", FluentValue::from((cfg.start_seed + (runs as u64) - 1).to_string())),
+                        ],
                     ),
                     TagColor::Green,
                 );
@@ -485,6 +523,7 @@ mod tests {
                 captured_stdout: out.to_string(),
                 elapsed_secs: 0.001,
                 memory_bytes: None,
+                ..Default::default()
             })
         });
         runner.base.set_executor(Arc::new(mock));

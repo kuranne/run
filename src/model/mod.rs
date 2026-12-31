@@ -13,7 +13,8 @@ pub mod sandbox;
 
 pub use config::{
     Config, CoreConfig, CustomLanguageConfig, ExcludeConfig, PresetFlags, ProjectConfig,
-    SandboxConfig, TaskConfig, TaskTable, TemplateConfig, TemplateFileEntry, TemplateTable,
+    ResolvedTaskParam, SandboxConfig, TaskArgTable, TaskArgsConfig, TaskConfig, TaskTable,
+    TemplateConfig, TemplateFileEntry, TemplateTable,
 };
 pub use error::RunError;
 pub use metadata::{
@@ -23,6 +24,7 @@ pub use metadata::{
 };
 pub use options::{BenchStats, CommandExecutor, ExecOutcome, ExecSpec, RunnerOptions, UiMode};
 pub use report::{
-    CompileReport, JsonReport, RunReport, StressReport, TestCaseReport, TestSuiteReport,
+    CompileReport, JsonReport, JsonlEvent, RunReport, StressReport, TaskStageReport,
+    TestCaseReport, TestSuiteReport,
 };
 pub use sandbox::{ExecOutput, HostOs, SandboxEnv};

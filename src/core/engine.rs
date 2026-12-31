@@ -21,7 +21,8 @@ use crate::util::config::Config;
 use crate::util::env::PackageMetadata;
 use crate::model::error::RunError;
 use crate::util::glob::{match_extension, match_path};
-use crate::util::output::{Printer, TagColor};
+use crate::util::i18n::{t, tf, FluentValue};
+use crate::util::output::{Printer, TagColor, Verbosity};
 use crate::util::security::Validator;
 
 /// Main orchestrator managing caching, source discovery (`-L`), and [`HandlerRegistry`] dispatch.
@@ -49,7 +50,7 @@ impl CompilerRunner {
         printer: Printer,
     ) -> Result<Self, RunError> {
         let cache = if options.no_cache {
-            printer.debug("Cache disabled via --no-cache");
+            printer.debug(&t("core-engine-no-cache"));
             None
         } else {
             let cwd = std::env::current_dir()?;
@@ -95,6 +96,46 @@ impl CompilerRunner {
             cache,
             registry: HandlerRegistry::new(),
         })
+    }
+
+    /// Run `f` with runner printers and `capture_silent` optionally silenced,
+    /// restoring the original `printer`, `base.printer`, `base.options.quiet`,
+    /// and `base.capture_silent` state unconditionally afterward.
+    pub fn with_quiet_capture<R>(
+        &mut self,
+        silence_base: bool,
+        silence_runner: bool,
+        capture_silent: bool,
+        f: impl FnOnce(&mut Self, Printer) -> R,
+    ) -> R {
+        let orig_printer = self.printer;
+        let orig_base_printer = self.base.printer;
+        let orig_quiet = self.base.options.quiet;
+        let orig_capture_silent = self.base.capture_silent;
+
+        let quiet_printer = Printer::with_ui_mode(
+            Verbosity::Quiet,
+            orig_base_printer.colors(),
+            orig_base_printer.ui_mode(),
+        );
+        if silence_base {
+            self.base.printer = quiet_printer;
+        }
+        if silence_runner {
+            self.printer = quiet_printer;
+            self.base.options.quiet = true;
+        }
+        if capture_silent {
+            self.base.capture_silent = true;
+        }
+
+        let res = f(self, orig_printer);
+
+        self.printer = orig_printer;
+        self.base.printer = orig_base_printer;
+        self.base.options.quiet = orig_quiet;
+        self.base.capture_silent = orig_capture_silent;
+        res
     }
 
     /// Recursively discover C/C++/Java and custom-language source files under `path`
@@ -193,14 +234,14 @@ impl CompilerRunner {
     pub fn handle_single_file(&mut self, fp: &Path) -> Result<bool, RunError> {
         if !Validator::validate_path(fp) {
             if !self.base.options.force {
-                return Err(RunError::config(format!(
-                    "Refusing to process file with suspicious characters: {}. Use -f / --force to override.",
-                    fp.display()
+                return Err(RunError::config(tf(
+                    "core-engine-suspicious-file-refuse",
+                    &[("path", FluentValue::from(fp.display().to_string()))],
                 )));
             }
-            self.printer.warning(&format!(
-                "Processing file with suspicious characters due to --force: {}",
-                fp.display()
+            self.printer.warning(&tf(
+                "core-engine-suspicious-file-force",
+                &[("path", FluentValue::from(fp.display().to_string()))],
             ));
         }
 
@@ -218,7 +259,10 @@ impl CompilerRunner {
             if !self.base.options.quiet {
                 self.printer.action(
                     "SKIP",
-                    &format!("{name} is in exclude files"),
+                    &tf(
+                        "core-engine-skip-excluded-file",
+                        &[("name", FluentValue::from(name.as_str()))],
+                    ),
                     TagColor::Gray,
                 );
             }
@@ -239,7 +283,10 @@ impl CompilerRunner {
             if !self.base.options.quiet {
                 self.printer.action(
                     "SKIP",
-                    &format!("{ext} file is exclude extensions"),
+                    &tf(
+                        "core-engine-skip-excluded-ext",
+                        &[("ext", FluentValue::from(ext.as_str()))],
+                    ),
                     TagColor::Gray,
                 );
             }
@@ -257,7 +304,10 @@ impl CompilerRunner {
                 self.base.options.target_files = vec![fp.to_path_buf()];
                 return self.base.execute_binary(fp, &[]);
             }
-            return Err(RunError::config(format!("Unsupported extension: {ext}")));
+            return Err(RunError::config(tf(
+                "core-engine-unsupported-ext",
+                &[("ext", FluentValue::from(ext.as_str()))],
+            )));
         };
 
         self.base.options.target_files = vec![fp.to_path_buf()];
@@ -307,9 +357,7 @@ impl CompilerRunner {
             return JavaHandler.run_multi(paths, &mut ctx);
         }
 
-        Err(RunError::config(
-            "No supported files found for multi-compile",
-        ))
+        Err(RunError::config(t("core-engine-no-multi-files")))
     }
 
     /// Compile and run `files` (in multi-file mode when `multi` is `true`, otherwise
@@ -322,8 +370,10 @@ impl CompilerRunner {
             match self.handle_multi_compile(files) {
                 Ok(ok) => ok,
                 Err(err) => {
-                    self.printer
-                        .error(&format!("Multi-file compilation failed: {err}"));
+                    self.printer.error(&tf(
+                        "core-engine-multi-failed",
+                        &[("err", FluentValue::from(err.to_string()))],
+                    ));
                     false
                 }
             }
@@ -334,8 +384,13 @@ impl CompilerRunner {
                     Ok(true) => {}
                     Ok(false) => all_ok = false,
                     Err(err) => {
-                        self.printer
-                            .error(&format!("Failed to process {}: {err}", fp.display()));
+                        self.printer.error(&tf(
+                            "core-engine-process-failed",
+                            &[
+                                ("path", FluentValue::from(fp.display().to_string())),
+                                ("err", FluentValue::from(err.to_string())),
+                            ],
+                        ));
                         all_ok = false;
                     }
                 }

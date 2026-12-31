@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::engine::CompilerRunner;
 use crate::model::error::RunError;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::TagColor;
 use crate::util::security::SecurityManager;
 
@@ -48,18 +49,23 @@ impl InteractiveRunner {
         {
             Ok(c) => c,
             Err(err) => {
-                runner.printer.error(&format!(
-                    "Failed to prepare interactor {}: {err}",
-                    interactor_path.display()
+                runner.printer.error(&tf(
+                    "core-inter-prep-failed",
+                    &[
+                        ("path", FluentValue::from(interactor_path.display().to_string())),
+                        ("err", FluentValue::from(err.to_string())),
+                    ],
                 ));
                 return false;
             }
         };
 
-        runner.printer.info(&format!(
-            "Interactive session: {} <-> {}",
-            first_target.display(),
-            interactor_path.display()
+        runner.printer.info(&tf(
+            "core-inter-session",
+            &[
+                ("target", FluentValue::from(first_target.display().to_string())),
+                ("interactor", FluentValue::from(interactor_path.display().to_string())),
+            ],
         ));
 
         match Self::bridge_processes(
@@ -73,9 +79,12 @@ impl InteractiveRunner {
                 if outcome.passed {
                     runner.printer.status(
                         "PASS",
-                        &format!(
-                            "Interactive judge passed in {:.3}s ({} exchange lines)",
-                            outcome.elapsed_secs, outcome.total_lines
+                        &tf(
+                            "core-inter-passed",
+                            &[
+                                ("secs", FluentValue::from(format!("{:.3}", outcome.elapsed_secs))),
+                                ("lines", FluentValue::from(outcome.total_lines.to_string())),
+                            ],
                         ),
                         TagColor::Green,
                     );
@@ -83,14 +92,17 @@ impl InteractiveRunner {
                 } else {
                     runner.printer.status(
                         "FAIL",
-                        &format!(
-                            "Interactive judge failed (target={}, interactor={})",
-                            outcome.target_exit, outcome.interactor_exit
+                        &tf(
+                            "core-inter-failed",
+                            &[
+                                ("target_exit", FluentValue::from(outcome.target_exit.to_string())),
+                                ("interactor_exit", FluentValue::from(outcome.interactor_exit.to_string())),
+                            ],
                         ),
                         TagColor::Red,
                     );
                     if !outcome.transcript.is_empty() {
-                        runner.printer.info("Transcript (recent exchanges):");
+                        runner.printer.info(&t("core-inter-transcript"));
                         for line in &outcome.transcript {
                             println!("  {line}");
                         }
@@ -99,7 +111,10 @@ impl InteractiveRunner {
                 }
             }
             Err(err) => {
-                runner.printer.error(&format!("Interactive session error: {err}"));
+                runner.printer.error(&tf(
+                    "core-inter-error",
+                    &[("err", FluentValue::from(err.to_string()))],
+                ));
                 false
             }
         }
@@ -113,11 +128,11 @@ impl InteractiveRunner {
     ) -> Result<Vec<String>, RunError> {
         let first = files
             .first()
-            .ok_or_else(|| RunError::execution("No target file provided"))?;
+            .ok_or_else(|| RunError::execution(t("core-inter-no-target")))?;
         if !first.exists() {
-            return Err(RunError::execution(format!(
-                "File not found: {}",
-                first.display()
+            return Err(RunError::execution(tf(
+                "core-inter-file-missing",
+                &[("path", FluentValue::from(first.display().to_string()))],
             )));
         }
 
@@ -157,9 +172,9 @@ impl InteractiveRunner {
             runner, files, multi,
         ) {
             Ok((true, Some(bin))) if bin.exists() => Ok(vec![bin.to_string_lossy().into_owned()]),
-            Ok(_) => Err(RunError::compilation(format!(
-                "No executable artifact produced for {}",
-                first.display()
+            Ok(_) => Err(RunError::compilation(tf(
+                "core-inter-no-artifact",
+                &[("path", FluentValue::from(first.display().to_string()))],
             ))),
             Err(msg) => Err(RunError::compilation(msg)),
         }
@@ -197,19 +212,19 @@ impl InteractiveRunner {
         let sol_stdin = sol_child
             .stdin
             .take()
-            .ok_or_else(|| RunError::execution("Failed to open target stdin pipe"))?;
+            .ok_or_else(|| RunError::execution(t("core-inter-pipe-sol-in")))?;
         let sol_stdout = sol_child
             .stdout
             .take()
-            .ok_or_else(|| RunError::execution("Failed to open target stdout pipe"))?;
+            .ok_or_else(|| RunError::execution(t("core-inter-pipe-sol-out")))?;
         let int_stdin = int_child
             .stdin
             .take()
-            .ok_or_else(|| RunError::execution("Failed to open interactor stdin pipe"))?;
+            .ok_or_else(|| RunError::execution(t("core-inter-pipe-int-in")))?;
         let int_stdout = int_child
             .stdout
             .take()
-            .ok_or_else(|| RunError::execution("Failed to open interactor stdout pipe"))?;
+            .ok_or_else(|| RunError::execution(t("core-inter-pipe-int-out")))?;
 
         let transcript: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let total_lines: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
@@ -285,9 +300,9 @@ impl InteractiveRunner {
                 let _ = int_child.wait();
                 let _ = sol_to_int.join();
                 let _ = int_to_sol.join();
-                return Err(RunError::execution(format!(
-                    "Interactive session timed out after {} seconds.",
-                    timeout_secs.unwrap_or(0.0)
+                return Err(RunError::execution(tf(
+                    "core-inter-timeout",
+                    &[("secs", FluentValue::from(timeout_secs.unwrap_or(0.0).to_string()))],
                 )));
             }
             thread::sleep(Duration::from_millis(5));

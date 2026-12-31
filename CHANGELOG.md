@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.0] - 2026-12-31
+
+### 🚀 Multi-Level Parallel Task DAG, Streaming JSONL, Compact JSON, Typed Args & Fluent i18n
+
+Version `1.2.0` graduates `run` into a full cross-platform task orchestrator and adds live streaming telemetry, built-in JSON compaction, typed task arguments, Competitive Companion integration, Modern inline word/whitespace diffs, and a Mozilla Fluent i18n runtime.
+
+### Added
+- **Multi-Level Parallel Task DAG (`depends_on` / `deps`)**: Replaced leaf-only parallel execution with a 3-color DFS-validated topological ready-queue scheduler bounded by `-j`/`--jobs` (toggleable via `--parallel` / `--no-parallel` / `parallel = false`), explicit `--task <NAME>` dispatch, accurate `mode: "task"` reporting, and per-stage `stages` telemetry inside `--json`.
+- **Task-Level `timeout_secs`, Thread-Safe `cwd` & Trusted Build-Tool `env`**: Added `timeout_secs` (alias `timeout`) to `[tasks.<name>]` and OS overrides, moved task working directories to thread-safe `Command::current_dir`, and enabled explicit repo-declared build-tool env vars (e.g. `RUSTFLAGS = "-D warnings"`) outside `--sandbox`/`--restrict` while keeping loader/shell hijackers and F12 host/`.env`/`--env`/`${env:...}` sanitization intact.
+- **Built-in `--json --compact` & `--max-output-chars`**: Single-line token-efficient JSON preserving standard `RunJsonReport` field names (stripping null/empty/false fields, summarizing passing runs/stages/tests, and truncating failing output/diffs to UTF-8 char limits), plus optional `compact`, `max_output_chars`, and `parallel` pass-through in MCP tools.
+- **Streaming `--jsonl` Progress Events**: Live newline-delimited JSON events (`task_start`, `task_skip`, `task_done`, `compile_done`, `run_done`, `test_case`, `bench_done`, `stress_done`, `warning`, `error`, `summary`) flushed immediately as each stage finishes.
+- **Parameterized Tasks (`args` / `params`)**: Supports shorthand defaults/optionals (`"profile=debug"`, `"tag?"`) and ordered structured tables (`[tasks.<name>.args.<param>]` with `default`, `choices`, `type`, `required`, `desc`).
+- **Enhanced SHA-256 Task Caching (`inputs` / `outputs`)**: Added `inputs`/`outputs` aliases, task `env` fingerprinting, and literal-prefix glob walking so explicit `target/` output globs are tracked accurately.
+- **Competitive Companion (`--listen`) & Modern Inline Diffs**: Added `--listen [PORT]` to fetch problem test cases into `--test-dir`, plus inline word/whitespace highlighting in `UiMode::Modern` diffs.
+- **Mozilla Fluent i18n Runtime**: Added `--locale <CODE>`, `[core].locale`, `RUN_LOCALE` resolution, and complete English Fluent message catalogs under `locales/en/`.
+- **Completions & Documentation**: Updated Zsh, Bash, Fish, and PowerShell completions with all `v1.2.0` flags (including dynamic `--task` completion) and expanded `docs/agent_and_json.md`, `docs/configuration.md`, `README.md`, and `.agents/skills/run-cli/SKILL.md`.
+
+### Fixed & Improved
+- Fixed raw `print!("{stdout}")` leaking from parallel DAG dependencies when `--json` / `--jsonl` / `--tui` sinks are active.
+- Prevented `ProgressBar` collisions with `--test-dir` case output in `UiMode::Modern` and suppressed `--expect` status logs under `capture_silent`.
+
+---
+
 ## [1.1.0] - 2026-11-26
 
 ### ✨ MCP Server, Resource Limits, Task DAG, Cache Locking, CP Tools & REPL

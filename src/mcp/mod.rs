@@ -66,6 +66,10 @@ pub struct RunCodeParams {
     pub sandbox: Option<bool>,
     /// Maximum captured output bytes (defaults to `64K` in MCP; pass `"0"` for unlimited).
     pub max_output: Option<String>,
+    /// Emit compact single-line JSON output (`--compact`).
+    pub compact: Option<bool>,
+    /// Cap stdout/stderr/diff/testcase field length in characters (`--max-output-chars`).
+    pub max_output_chars: Option<usize>,
 }
 
 /// Parameters for the `run_tests` MCP tool.
@@ -95,6 +99,10 @@ pub struct RunTestsParams {
     pub no_cache: Option<bool>,
     /// Maximum captured output bytes (defaults to `64K` in MCP; pass `"0"` for unlimited).
     pub max_output: Option<String>,
+    /// Emit compact single-line JSON output (`--compact`).
+    pub compact: Option<bool>,
+    /// Cap stdout/stderr/diff/testcase field length in characters (`--max-output-chars`).
+    pub max_output_chars: Option<usize>,
 }
 
 /// Parameters for the `bench_code` MCP tool.
@@ -178,6 +186,12 @@ pub struct RunTaskParams {
     pub mem_limit: Option<String>,
     /// Maximum captured output bytes (defaults to `64K` in MCP; pass `"0"` for unlimited).
     pub max_output: Option<String>,
+    /// Emit compact single-line JSON output (`--compact`).
+    pub compact: Option<bool>,
+    /// Cap stdout/stderr/diff/testcase field length in characters (`--max-output-chars`).
+    pub max_output_chars: Option<usize>,
+    /// Run ready task DAG stages in parallel (`false` passes `--no-parallel`).
+    pub parallel: Option<bool>,
     /// Optional working directory (must stay inside `--mcp-root` if set).
     pub cwd: Option<String>,
 }
@@ -446,6 +460,13 @@ fn build_run_code_args(params: &RunCodeParams) -> Vec<String> {
     if params.sandbox.unwrap_or(false) {
         args.push("--sandbox".to_string());
     }
+    if params.compact.unwrap_or(false) {
+        args.push("--compact".to_string());
+    }
+    if let Some(chars) = params.max_output_chars {
+        args.push("--max-output-chars".to_string());
+        args.push(chars.to_string());
+    }
     args.extend(params.targets.iter().cloned());
     if let Some(ref extra) = params.args
         && !extra.is_empty()
@@ -491,6 +512,13 @@ fn build_run_tests_args(params: &RunTestsParams) -> Vec<String> {
     }
     if params.no_cache.unwrap_or(false) {
         args.push("--no-cache".to_string());
+    }
+    if params.compact.unwrap_or(false) {
+        args.push("--compact".to_string());
+    }
+    if let Some(chars) = params.max_output_chars {
+        args.push("--max-output-chars".to_string());
+        args.push(chars.to_string());
     }
     args.push(params.target.clone());
     args
@@ -754,6 +782,17 @@ impl RunMcpServer {
             args.push("--mem-limit".to_string());
             args.push(mem_limit.clone());
         }
+        if params.compact.unwrap_or(false) {
+            args.push("--compact".to_string());
+        }
+        if let Some(chars) = params.max_output_chars {
+            args.push("--max-output-chars".to_string());
+            args.push(chars.to_string());
+        }
+        if params.parallel == Some(false) {
+            args.push("--no-parallel".to_string());
+        }
+        args.push("--task".to_string());
         args.push(params.task.clone());
         if let Some(ref extra) = params.args
             && !extra.is_empty()
@@ -899,6 +938,8 @@ mod tests {
             keep: Some(false),
             sandbox: Some(false),
             max_output: None,
+            compact: None,
+            max_output_chars: None,
         });
         assert_eq!(
             run_args,
@@ -937,6 +978,8 @@ mod tests {
             cwd: None,
             no_cache: None,
             max_output: None,
+            compact: None,
+            max_output_chars: None,
         });
         assert_eq!(
             test_args,

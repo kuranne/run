@@ -22,6 +22,7 @@ use crate::model::config::SandboxConfig;
 use crate::model::error::RunError;
 use crate::model::metadata::PackageMetadata;
 pub use crate::model::sandbox::{ExecOutput, HostOs, SandboxEnv};
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::Printer;
 use crate::util::process::MonitoredChild;
 
@@ -156,8 +157,9 @@ impl SandboxEnv for SystemSandboxEnv {
         let mut child = MonitoredChild::spawn(&mut cmd)?;
         let out = child.wait_with_timeout(timeout, None)?;
         if out.timed_out {
-            return Err(RunError::execution(format!(
-                "Command '{program}' timed out during sandbox operation"
+            return Err(RunError::execution(tf(
+                "err-sandbox-timeout",
+                &[("program", FluentValue::from(program))],
             )));
         }
         Ok(ExecOutput {
@@ -252,9 +254,7 @@ impl NativeRestrictor {
         match env.os() {
             HostOs::Linux => {
                 if env.which("bwrap").is_none() {
-                    return Err(RunError::config(
-                        "Bubblewrap ('bwrap') binary not found in PATH. Please install bubblewrap (bwrap) or use --sandbox with Docker/Podman.",
-                    ));
+                    return Err(RunError::config(t("err-sandbox-bwrap-missing")));
                 }
                 let actual_cwd = match cwd {
                     Some(c) => c.to_string_lossy().into_owned(),
@@ -320,12 +320,8 @@ impl NativeRestrictor {
                 bwrap.extend(cmd.iter().cloned());
                 Ok(bwrap)
             }
-            HostOs::MacOs => Err(RunError::config(
-                "--restrict is only supported on Linux (via Bubblewrap). On macOS, please use --sandbox (Docker/Podman) for isolation.",
-            )),
-            HostOs::Windows | HostOs::Other => Err(RunError::config(
-                "--restrict is only supported on Linux (via Bubblewrap). Use --sandbox instead.",
-            )),
+            HostOs::MacOs => Err(RunError::config(t("err-sandbox-restrict-macos"))),
+            HostOs::Windows | HostOs::Other => Err(RunError::config(t("err-sandbox-restrict-other"))),
         }
     }
 }
@@ -363,33 +359,34 @@ impl ContainerSandbox {
                 return Ok(candidate.to_string());
             }
         }
-        Err(RunError::config(
-            "No container engine (Docker/Podman) found. Please install one to use --sandbox.",
-        ))
+        Err(RunError::config(t("err-sandbox-no-engine")))
     }
 
     /// Trim and strictly validate an OCI container image reference to prevent option injection.
     pub fn validate_image_name(image: &str) -> Result<String, RunError> {
         let clean = image.trim();
         if clean.is_empty() {
-            return Err(RunError::config("Container image name cannot be empty."));
+            return Err(RunError::config(t("err-sandbox-image-empty")));
         }
         if clean.starts_with('-') {
-            return Err(RunError::config(format!(
-                "Invalid container image '{image}': Image name cannot start with '-'."
+            return Err(RunError::config(tf(
+                "err-sandbox-image-leading-dash",
+                &[("image", FluentValue::from(image))],
             )));
         }
         if clean
             .chars()
             .any(|c| c.is_control() || " \t\n\r;|<>&`$()\"'\\".contains(c))
         {
-            return Err(RunError::config(format!(
-                "Invalid container image '{image}': Image name contains invalid characters."
+            return Err(RunError::config(tf(
+                "err-sandbox-image-invalid-chars",
+                &[("image", FluentValue::from(image))],
             )));
         }
         if !image_name_regex().is_match(clean) {
-            return Err(RunError::config(format!(
-                "Invalid container image '{image}': Must be a valid OCI container image reference."
+            return Err(RunError::config(tf(
+                "err-sandbox-image-invalid-oci",
+                &[("image", FluentValue::from(image))],
             )));
         }
         Ok(clean.to_string())
@@ -443,9 +440,9 @@ impl ContainerSandbox {
             dockerfile_path.to_path_buf()
         };
         if !df_fs_path.exists() {
-            return Err(RunError::config(format!(
-                "Dockerfile '{}' not found.",
-                dockerfile_path.display()
+            return Err(RunError::config(tf(
+                "err-sandbox-dockerfile-not-found",
+                &[("path", FluentValue::from(dockerfile_path.display().to_string()))],
             )));
         }
         let content = fs::read(&df_fs_path).map_err(RunError::Io)?;
@@ -470,9 +467,9 @@ impl ContainerSandbox {
 
         let dockerignore = context_fs_dir.join(".dockerignore");
         if !dockerignore.exists() {
-            env.warn(&format!(
-                "No .dockerignore found in build context '{}'. Sensitive or large files may be included in build context.",
-                context_dir.display()
+            env.warn(&tf(
+                "err-sandbox-no-dockerignore",
+                &[("dir", FluentValue::from(context_dir.display().to_string()))],
             ));
         }
 
@@ -507,9 +504,12 @@ impl ContainerSandbox {
             None,
         )?;
         if inspect.code != 0 || inspect.stdout.trim().is_empty() {
-            Printer::global().info(&format!(
-                "Building sandbox image '{image_name}' from {}...",
-                dockerfile_path.display()
+            Printer::global().info(&tf(
+                "err-sandbox-building-image",
+                &[
+                    ("image", FluentValue::from(image_name.as_str())),
+                    ("path", FluentValue::from(dockerfile_path.display().to_string())),
+                ],
             ));
             let build = env.run_capture(
                 engine,
@@ -524,9 +524,9 @@ impl ContainerSandbox {
                 None,
             )?;
             if build.code != 0 {
-                return Err(RunError::config(format!(
-                    "Failed to build Dockerfile '{}'.",
-                    dockerfile_path.display()
+                return Err(RunError::config(tf(
+                    "err-sandbox-dockerfile-build-failed",
+                    &[("path", FluentValue::from(dockerfile_path.display().to_string()))],
                 )));
             }
         }
@@ -675,7 +675,10 @@ impl ComposeSandbox {
 
     /// Instance/testable `docker compose -f <file> up -d`.
     pub fn setup_with(&mut self, compose_file: &str, env: &dyn SandboxEnv) -> Result<(), RunError> {
-        Printer::global().info(&format!("Starting docker-compose from {compose_file}..."));
+        Printer::global().info(&tf(
+            "err-sandbox-compose-starting",
+            &[("file", FluentValue::from(compose_file))],
+        ));
         let res = env.run_capture(
             "docker",
             &[
@@ -688,8 +691,9 @@ impl ComposeSandbox {
             None,
         )?;
         if res.code != 0 {
-            return Err(RunError::config(format!(
-                "Failed to start docker-compose using {compose_file}"
+            return Err(RunError::config(tf(
+                "err-sandbox-compose-failed",
+                &[("file", FluentValue::from(compose_file))],
             )));
         }
         if !self.active_files.iter().any(|f| f == compose_file) {
@@ -947,8 +951,9 @@ impl PersistentSandbox {
         let persist_prefix = &PackageMetadata::get().sandbox.persist_prefix;
         let container_name = format!("{persist_prefix}{pid}-{}", unique_hex(6));
 
-        Printer::global().info(&format!(
-            "Starting persistent sandbox container ({validated_image})..."
+        Printer::global().info(&tf(
+            "err-sandbox-persist-starting",
+            &[("image", FluentValue::from(validated_image.as_str()))],
         ));
 
         let mut cmd = vec![
@@ -984,9 +989,9 @@ impl PersistentSandbox {
 
         let res = env.run_capture(engine, &cmd, None)?;
         if res.code != 0 {
-            return Err(RunError::config(format!(
-                "Failed to start persistent container: {}",
-                res.stderr
+            return Err(RunError::config(tf(
+                "err-sandbox-persist-start-failed",
+                &[("err", FluentValue::from(res.stderr.as_str()))],
             )));
         }
 
@@ -1000,7 +1005,7 @@ impl PersistentSandbox {
         let Some(cid) = self.container_id.take() else {
             return;
         };
-        Printer::global().info("Stopping persistent sandbox container...");
+        Printer::global().info(&t("err-sandbox-persist-stopping"));
         let timeout = Some(Duration::from_secs(
             PackageMetadata::get().sandbox.cleanup_timeout_secs,
         ));
@@ -1024,7 +1029,7 @@ impl PersistentSandbox {
         env: &dyn SandboxEnv,
     ) -> Result<Vec<String>, RunError> {
         let Some(cid) = &self.container_id else {
-            return Err(RunError::execution("Persistent container is not running."));
+            return Err(RunError::execution(t("err-sandbox-persist-not-running")));
         };
         let cwd = env.cwd()?.to_string_lossy().into_owned();
         let mut exec_cmd = vec![self.engine.clone(), "exec".into()];

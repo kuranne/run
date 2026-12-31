@@ -57,7 +57,7 @@ run --json --test-dir cases/ sol.cpp
 | **Testing & Fuzzing** | `--expect` unified diffs, `--test-dir` + `--filter`, `--bench [N]` + `--warmup`, `--stress <gen> <brute>` + `--checker` |
 | **Modern UI, TUI & Plain** | Vite/Clack animated CLI + Braille spinners on TTY, `--plain` classic `[ TAG ]` mode, `ratatui` `--tui` (`Ctrl+O` collapsible tests, `/` fuzzy filter, `i` stdin editor, `d` test-dir picker, `w` auto-watch, `b` sparkline bench), `fzf` picker |
 | **Debugging & Sandboxing** | `--debug` / `--gdb` / `--lldb` / `--valgrind` / `--asan` / `--tsan`, Docker/Podman `--sandbox`, Linux Bubblewrap `--restrict` |
-| **Agent & CI Friendly** | `--json` single-object report, `--json-schema` Draft 2020-12 schema, reusable `.agents/skills/run-cli/` skill |
+| **Agent & CI Friendly** | `--json`, `--compact`, `--max-output-chars`, `--jsonl` streaming, `--json-schema`, `--mcp` stdio server, `.agents/skills/run-cli/` skill |
 
 ---
 
@@ -68,7 +68,7 @@ run --json --test-dir cases/ sol.cpp
 | [Configuration (`Run.toml`)](docs/configuration.md) | `[core]`, `[runners]`, `[presets]`, `[tasks]`, `[projects]`, `[[languages]]`, `[sandbox]` |
 | [Testing, Benchmarking & Stress](docs/testing_and_benchmarking.md) | `-t`/`-M`, `-i`/`--stdin-text`/`--stdin-file`, `--expect`, `--test-dir`/`--filter`, `--bench`, `--stress`/`--checker` |
 | [UI, Animations & Interactive TUI](docs/ui_and_tui.md) | Vite/Clack CLI, `--plain`, `--tui` hotkeys, `Ctrl+O` collapsible tests, `fzf` finder |
-| [Agent & `--json` Integration](docs/agent_and_json.md) | `--json` schema, `--json-schema`, CI/LLM workflows, token-saving `run_compact.py` |
+| [Agent & `--json` Integration](docs/agent_and_json.md) | `--json`, `--compact`, `--jsonl` streaming, `--json-schema`, `--mcp` server, `run_compact.py` |
 | [Debugging & Sanitizers](docs/debugging_and_sanitizers.md) | `--debug`, `--gdb`, `--lldb`, `--valgrind`, `--asan`, `--tsan`, `--sanitize` |
 | [Sandboxed Execution](docs/sandboxed_execution.md) | Docker/Podman `--sandbox`, Dockerfiles, Compose, persistent watch containers, `--restrict` |
 | [Templates & Scaffolding](docs/templates_and_scaffolding.md) | `--new`, `--template`, `--init`, multi-file templates |

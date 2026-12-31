@@ -18,6 +18,7 @@ use crate::core::handlers::script_handler::ScriptHandler;
 use crate::util::cache::CacheManager;
 use crate::util::config::Config;
 use crate::model::error::RunError;
+use crate::util::i18n::{tf, FluentValue};
 use crate::util::output::Printer;
 
 /// Prefix `-`-leading relative paths with `./` so compilers and interpreters
@@ -95,9 +96,9 @@ pub trait LanguageHandler: Send + Sync {
         _paths: &[PathBuf],
         _ctx: &mut ExecutionContext<'_>,
     ) -> Result<bool, RunError> {
-        Err(RunError::config(format!(
-            "{} does not support multi-file compilation.",
-            self.name()
+        Err(RunError::config(tf(
+            "core-registry-no-multi",
+            &[("name", FluentValue::from(self.name()))],
         )))
     }
 }

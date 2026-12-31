@@ -16,9 +16,10 @@ use regex::Regex;
 use crate::core::registry::{
     dotted_ext_lower, normalize_leading_dash, ExecutionContext, LanguageHandler,
 };
+use crate::model::error::RunError;
 use crate::util::config::Config;
 use crate::util::env::PackageMetadata;
-use crate::model::error::RunError;
+use crate::util::i18n::{t, tf, FluentValue};
 use crate::util::output::Printer;
 use crate::util::sandbox::{SandboxEnv, SystemSandboxEnv};
 
@@ -48,7 +49,7 @@ impl ScriptHandler {
     /// Locate the first available interpreter from `candidates`, returning `candidates[0]` directly in `--sandbox` mode.
     pub fn get_interpreter_path(candidates: &[String], sandbox: bool) -> Result<String, RunError> {
         let Some(first) = candidates.first() else {
-            return Err(RunError::config("Interpreter candidate list is empty."));
+            return Err(RunError::config(t("core-script-empty-list")));
         };
         if sandbox {
             return Ok(first.clone());
@@ -58,9 +59,9 @@ impl ScriptHandler {
                 return Ok(resolved.to_string_lossy().into_owned());
             }
         }
-        Err(RunError::config(format!(
-            "Interpreter not found. Tried: {}",
-            candidates.join(", ")
+        Err(RunError::config(tf(
+            "core-script-not-found",
+            &[("list", FluentValue::from(candidates.join(", ")))],
         )))
     }
 
@@ -254,8 +255,9 @@ impl LanguageHandler for ScriptHandler {
             ".pl" => &runners.perl,
             ".lua" => &runners.lua,
             other => {
-                return Err(RunError::config(format!(
-                    "Unsupported script extension: {other}"
+                return Err(RunError::config(tf(
+                    "core-script-unsupported",
+                    &[("ext", FluentValue::from(other))],
                 )));
             }
         };
