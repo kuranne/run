@@ -109,3 +109,55 @@ def test_json_max_output_truncation(
     assert "HEAD_" in data["run"]["stdout"]
     assert "_TAIL" in data["run"]["stdout"]
     assert "truncated" in data["run"]["stdout"]
+
+
+def test_json_compact_and_max_output_chars_and_jsonl(
+    work_dir: Path, run_cli: Callable[..., object]
+) -> None:
+    """Verify native --json --compact --max-output-chars and live --jsonl streaming."""
+    noisy_ok = work_dir / "noisy_ok.py"
+    noisy_ok.write_text('print("FIRST_" + "A" * 400)\nprint("FINAL_SUMMARY")\n', encoding="utf-8")
+
+    # Passing compact JSON is single-line, omits stdout, and keeps summary.
+    r_ok = run_cli(["--json", "--compact", "--max-output-chars", "80", str(noisy_ok)])
+    assert r_ok.returncode == 0, combined_output(r_ok)
+    assert len(r_ok.stdout.strip().splitlines()) == 1
+    ok_data = json.loads(r_ok.stdout)
+    assert ok_data["ok"] is True
+    assert ok_data["run"]["summary"] == "FINAL_SUMMARY"
+    assert "stdout" not in ok_data["run"]
+    assert "errors" not in ok_data
+
+    # Failing compact JSON preserves truncated output + errors.
+    noisy_fail = work_dir / "noisy_fail.py"
+    noisy_fail.write_text(
+        'import sys\nprint("HEAD_" + "B" * 400 + "_TAIL")\nsys.exit(2)\n',
+        encoding="utf-8",
+    )
+    r_fail = run_cli(["--json", "--compact", "--max-output-chars", "60", str(noisy_fail)])
+    assert r_fail.returncode == 1
+    fail_data = json.loads(r_fail.stdout)
+    assert fail_data["ok"] is False
+    assert fail_data["run"]["truncated"] is True
+    assert "HEAD_" in fail_data["run"]["stdout"]
+    assert "_TAIL" in fail_data["run"]["stdout"]
+
+    # --jsonl streams NDJSON events ending with summary.
+    (work_dir / "Run.toml").write_text(
+        "[tasks.step1]\n"
+        'cmd = "python3 -c \\"print(\'S1_OK\')\\""\n'
+        "[tasks.step2]\n"
+        'depends_on = ["step1"]\n'
+        'cmd = "python3 -c \\"print(\'S2_OK\')\\""\n',
+        encoding="utf-8",
+    )
+    r_jl = run_cli(["--jsonl", "--compact", "--task", "step2"])
+    assert r_jl.returncode == 0, combined_output(r_jl)
+    lines = [l for l in r_jl.stdout.splitlines() if l.strip()]
+    events = [json.loads(l) for l in lines]
+    event_types = [e["event"] for e in events]
+    assert "task_start" in event_types
+    assert "task_done" in event_types
+    assert event_types[-1] == "summary"
+    assert events[-1]["report"]["ok"] is True
+    assert events[-1]["report"]["mode"] == "task"

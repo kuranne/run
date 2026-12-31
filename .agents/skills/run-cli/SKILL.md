@@ -24,11 +24,17 @@ run --json <sol> --stress <gen> <brute> --runs 100
 
 # Inspect exact output schema
 run --json-schema
+
+# Native compact single-line JSON (preserves standard RunJsonReport keys)
+run --json --compact --max-output-chars 500 <file>
+
+# Streaming NDJSON progress events (task_start, task_skip, task_done, summary)
+run --jsonl --compact --task <task-name>
 ```
 
-## Token-Saving Wrapper (`scripts/run_compact.py`)
+## Built-in Compact & Wrapper (`scripts/run_compact.py`)
 
-When child stdout/stderr or test suites may be large, call the wrapper to strip empty fields, keep only failing testcases in full, and truncate long output:
+Prefer built-in `run --json --compact --max-output-chars <N>` for zero extra process overhead. When you need the ultra-short legacy schema (`s`, `mem_mb`, `failures`), call the wrapper:
 
 ```bash
 python3 .agents/skills/run-cli/scripts/run_compact.py <file> [run-args...]

@@ -55,6 +55,9 @@ impl CommandExecutor for SystemCommandExecutor {
         };
 
         command.env_clear().envs(&spec.env);
+        if let Some(ref cwd) = spec.cwd {
+            command.current_dir(cwd);
+        }
 
         let mut stdin_bytes_to_pipe: Option<Vec<u8>> = None;
         if !spec.compiling
@@ -101,7 +104,7 @@ impl CommandExecutor for SystemCommandExecutor {
             command.stdout(Stdio::inherit());
         }
 
-        if sink_active {
+        if sink_active || spec.capture_stderr {
             command.stderr(Stdio::piped());
         } else if spec.quiet && spec.compiling {
             command.stderr(Stdio::null());
@@ -141,8 +144,10 @@ impl CommandExecutor for SystemCommandExecutor {
             }
             return Ok(ExecOutcome {
                 captured_stdout: String::new(),
+                captured_stderr: String::new(),
                 elapsed_secs,
                 memory_bytes: None,
+                exit_code: 0,
             });
         }
 
@@ -190,9 +195,9 @@ impl CommandExecutor for SystemCommandExecutor {
             kill_info.map(|_| &on_timeout_cb as &dyn Fn()),
         )?;
 
-        if sink_active && !output.stderr.is_empty() {
-            let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
-            emit_tui_event(UiEvent::Stderr(stderr_text));
+        let captured_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if sink_active && !spec.allow_nonzero_exit && !captured_stderr.is_empty() {
+            emit_tui_event(UiEvent::Stderr(captured_stderr.clone()));
         }
 
         if let Some(writer_handle) = stdin_writer {
@@ -249,6 +254,24 @@ impl CommandExecutor for SystemCommandExecutor {
         let captured_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if !output.status.success() {
             let code = exit_code_or_signal(output.status);
+            if spec.allow_nonzero_exit {
+                return Ok(ExecOutcome {
+                    captured_stdout,
+                    captured_stderr,
+                    elapsed_secs,
+                    memory_bytes: output.peak_memory_bytes,
+                    exit_code: code,
+                });
+            }
+            if sink_active && !spec.compiling {
+                emit_tui_event(UiEvent::RunResult {
+                    duration_secs: elapsed_secs,
+                    memory_bytes: output.peak_memory_bytes,
+                    stdout: captured_stdout,
+                    timed_out: false,
+                    memory_limit_exceeded: false,
+                });
+            }
             return Err(if spec.compiling {
                 RunError::compilation(tf(
                     "core-base-compile-failed-code",
@@ -264,8 +287,10 @@ impl CommandExecutor for SystemCommandExecutor {
 
         Ok(ExecOutcome {
             captured_stdout,
+            captured_stderr,
             elapsed_secs,
             memory_bytes: output.peak_memory_bytes,
+            exit_code: 0,
         })
     }
 }
@@ -274,10 +299,14 @@ impl CommandExecutor for SystemCommandExecutor {
 struct RawExecResult {
     /// Captured standard output when `capture_stdout` was requested.
     captured_stdout: String,
+    /// Captured standard error when `capture_stderr` was requested.
+    captured_stderr: String,
     /// Wall-clock execution duration in seconds.
     elapsed_secs: f64,
     /// Harvested peak memory consumption in bytes, if tracked.
     memory_bytes: Option<u64>,
+    /// Child process exit code (`0` on success).
+    exit_code: i32,
     /// Whether `--dry-run` short-circuited execution.
     dry_run: bool,
 }
@@ -315,8 +344,14 @@ pub struct BaseRunner {
     pub last_expect_passed: bool,
     /// When `true`, capture non-compile stdout into `last_captured_stdout` without printing it.
     pub capture_silent: bool,
-    /// Captured stdout from the most recent non-compile command (used by `--stress`).
+    /// Captured stdout from the most recent non-compile command (used by `--stress` and task stages).
     pub last_captured_stdout: String,
+    /// Captured stderr from the most recent command (used by parallel task stages).
+    pub last_captured_stderr: String,
+    /// Optional thread-safe working directory override passed to `Command::current_dir`.
+    pub cwd: Option<PathBuf>,
+    /// Repo-declared `[tasks.<name>].env` overrides merged via [`SecurityManager::merge_trusted_task_env`].
+    pub task_env: BTreeMap<String, String>,
     /// Container sandbox configuration from `Run.toml`.
     pub sandbox_config: SandboxConfig,
     /// Tagged terminal printer.
@@ -498,6 +533,8 @@ impl BaseRunner {
         )?;
         cloned.set_executor(Arc::clone(&self.executor));
         cloned.sandbox_config = self.sandbox_config.clone();
+        cloned.cwd = self.cwd.clone();
+        cloned.task_env = self.task_env.clone();
         Ok(cloned)
     }
 
@@ -587,6 +624,9 @@ impl BaseRunner {
             last_expect_passed: true,
             capture_silent: false,
             last_captured_stdout: String::new(),
+            last_captured_stderr: String::new(),
+            cwd: None,
+            task_env: BTreeMap::new(),
             sandbox_config: config.get_sandbox_config().clone(),
             printer,
             buffered_stdin,
@@ -647,6 +687,9 @@ impl BaseRunner {
         let exp_resolved = resolve_with_existing_ancestor(Path::new(expect_path));
 
         let mut allowed_roots = Vec::new();
+        if let Some(ref task_cwd) = self.cwd {
+            allowed_roots.push(fs::canonicalize(task_cwd).unwrap_or_else(|_| task_cwd.clone()));
+        }
         if let Ok(cwd) = std::env::current_dir() {
             allowed_roots.push(fs::canonicalize(&cwd).unwrap_or(cwd));
         }
@@ -787,8 +830,10 @@ impl BaseRunner {
                 .action("DRY-RUN", &format!("{tag}: {cmd_str}"), TagColor::Yellow);
             return Ok(RawExecResult {
                 captured_stdout: String::new(),
+                captured_stderr: String::new(),
                 elapsed_secs: 0.0,
                 memory_bytes: None,
+                exit_code: 0,
                 dry_run: true,
             });
         }
@@ -827,10 +872,19 @@ impl BaseRunner {
         }
 
         let custom_env = self.parse_custom_env();
-        let sanitized_env = SecurityManager::sanitize_execution_env(
+        let strict_sandbox = self.options.sandbox || self.options.restrict;
+        let mut sanitized_env = SecurityManager::sanitize_execution_env(
             Some(&custom_env),
-            self.options.sandbox || self.options.restrict,
+            strict_sandbox,
         );
+        if !self.task_env.is_empty() {
+            SecurityManager::merge_trusted_task_env(
+                &mut sanitized_env,
+                &self.task_env,
+                strict_sandbox,
+                self.options.unsafe_mode,
+            )?;
+        }
 
         let WrappedCommand {
             cmd: target_cmd,
@@ -839,6 +893,7 @@ impl BaseRunner {
 
         let is_debug = self.options.debug || self.options.gdb || self.options.lldb;
         let timeout_secs = if is_debug { None } else { self.options.timeout };
+        let sink_active = self.printer.has_tui_sink();
 
         let spec = ExecSpec {
             cmd: target_cmd,
@@ -856,6 +911,9 @@ impl BaseRunner {
                 self.options.mem_limit_bytes
             },
             active_container,
+            cwd: self.cwd.clone(),
+            capture_stderr: sink_active || self.capture_silent,
+            allow_nonzero_exit: !compiling && self.capture_silent,
             quiet: self.options.quiet,
             track_memory: self.options.memory,
         };
@@ -896,8 +954,10 @@ impl BaseRunner {
 
         Ok(RawExecResult {
             captured_stdout: outcome.captured_stdout,
+            captured_stderr: outcome.captured_stderr,
             elapsed_secs: outcome.elapsed_secs,
             memory_bytes: outcome.memory_bytes,
+            exit_code: outcome.exit_code,
             dry_run: false,
         })
     }
@@ -974,6 +1034,22 @@ impl BaseRunner {
         let is_debug = self.options.debug || self.options.gdb || self.options.lldb;
         if !compiling && !is_debug {
             self.last_captured_stdout = res.captured_stdout.clone();
+            self.last_captured_stderr = res.captured_stderr.clone();
+            if res.exit_code != 0 {
+                if tui_active && !self.capture_silent {
+                    emit_tui_event(UiEvent::RunResult {
+                        duration_secs: res.elapsed_secs,
+                        memory_bytes: res.memory_bytes,
+                        stdout: res.captured_stdout.clone(),
+                        timed_out: false,
+                        memory_limit_exceeded: false,
+                    });
+                }
+                return Err(RunError::execution(tf(
+                    "core-base-exec-failed-code",
+                    &[("code", FluentValue::from(res.exit_code.to_string()))],
+                )));
+            }
             if self.capture_silent {
                 // Silent capture mode (e.g. `--stress`): keep output in `last_captured_stdout`.
             } else if tui_active && !res.captured_stdout.is_empty() && !self.options.quiet {
@@ -1420,6 +1496,7 @@ mod tests {
                     captured_stdout: "hello world\n".to_string(),
                     elapsed_secs: 0.05,
                     memory_bytes: Some(4 * 1024 * 1024),
+                    ..Default::default()
                 })
             });
         runner.set_executor(Arc::new(mock));
@@ -1438,6 +1515,7 @@ mod tests {
                 captured_stdout: "different\n".to_string(),
                 elapsed_secs: 0.01,
                 memory_bytes: Some(2 * 1024 * 1024),
+                ..Default::default()
             })
         });
         runner.set_executor(Arc::new(mismatch_mock));
@@ -1458,6 +1536,7 @@ mod tests {
                     captured_stdout: String::new(),
                     elapsed_secs: 0.02,
                     memory_bytes: Some(12 * 1024 * 1024),
+                    ..Default::default()
                 })
             });
         runner.set_executor(Arc::new(compile_mock));
@@ -1547,6 +1626,7 @@ mod tests {
                 captured_stdout: "expected\n".to_string(),
                 elapsed_secs: 0.01,
                 memory_bytes: None,
+                ..Default::default()
             })
         });
         runner.set_executor(Arc::new(mock));
@@ -1559,6 +1639,7 @@ mod tests {
                 captured_stdout: "actual\n".to_string(),
                 elapsed_secs: 0.01,
                 memory_bytes: None,
+                ..Default::default()
             })
         });
         runner.set_executor(Arc::new(mismatch_mock));

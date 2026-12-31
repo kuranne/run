@@ -585,6 +585,7 @@ mod tests {
                     captured_stdout: String::new(),
                     elapsed_secs: 0.01,
                     memory_bytes: None,
+                    ..Default::default()
                 })
             });
         mock.expect_execute()
@@ -595,6 +596,7 @@ mod tests {
                     captured_stdout: String::new(),
                     elapsed_secs: 0.01,
                     memory_bytes: None,
+                    ..Default::default()
                 })
             });
         mock.expect_execute()
@@ -605,6 +607,7 @@ mod tests {
                     captured_stdout: String::new(),
                     elapsed_secs: 0.01,
                     memory_bytes: None,
+                    ..Default::default()
                 })
             });
         base.set_executor(Arc::new(mock));

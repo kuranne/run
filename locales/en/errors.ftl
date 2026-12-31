@@ -10,6 +10,7 @@ err-sec-root-warning = Running as root/administrator is dangerous for compiling/
 err-sec-root-override = { err-sec-root-warning } Proceeding due to override.
 err-sec-root-blocked = Execution as root is blocked. Use --unsafe to override.
 err-sec-dangerous-env = Rejected dangerous custom environment variable: { $key }
+err-sec-suspicious-task-env = Rejected suspicious compiler flag in task env '{ $key }': { $val }
 err-sec-suspicious-flag = Suspicious flag detected: { $flag }
 
 err-config-loaded = Loaded config: { $path }
@@ -37,6 +38,10 @@ err-config-parse-failed = Failed to parse { $loc }: { $err }
 err-config-root-must-be-table = Root of Run.toml must be a TOML table
 err-config-invalid-languages = Invalid '[[languages]]' section: { $err }
 err-config-invalid-project = Invalid '[projects.{ $name }]' section: { $err }
+err-config-task-timeout-invalid = Invalid timeout_secs for task '{ $name }': must be a positive finite number.
+err-config-task-params-and-args = Task '{ $name }' cannot define both 'params' and 'args'.
+err-config-task-arg-invalid-type = Task '{ $name }' argument '{ $param }' has unsupported type '{ $kind }' (expected string, int, float, or bool).
+err-config-task-parallel-bool = Task '{ $name }' field 'parallel' must be a boolean.
 
 err-sandbox-timeout = Command '{ $program }' timed out during sandbox operation
 err-sandbox-bwrap-missing = Bubblewrap ('bwrap') binary not found in PATH. Please install bubblewrap (bwrap) or use --sandbox with Docker/Podman.

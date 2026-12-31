@@ -119,6 +119,39 @@ pub enum UiEvent {
         /// Path to saved `actual.out`, if failed.
         actual_out: Option<String>,
     },
+    /// A DAG task stage started execution.
+    TaskStart {
+        /// Task name.
+        name: String,
+        /// Direct dependency task names.
+        deps: Vec<String>,
+    },
+    /// A DAG task stage was skipped.
+    TaskSkip {
+        /// Task name.
+        name: String,
+        /// Reason (`"platform"` or `"up_to_date"`).
+        reason: String,
+    },
+    /// A DAG task stage completed execution.
+    TaskDone {
+        /// Task name.
+        name: String,
+        /// Whether the stage succeeded.
+        ok: bool,
+        /// Stage wall-clock duration in seconds.
+        duration_secs: f64,
+        /// Peak resident memory observed during this stage, if harvested.
+        peak_memory_bytes: Option<u64>,
+        /// Captured standard output for this stage.
+        stdout: String,
+        /// Captured standard error for this stage.
+        stderr: String,
+        /// Concise single-line summary (last non-empty output line).
+        summary: Option<String>,
+        /// Error message when the stage failed.
+        error: Option<String>,
+    },
 }
 
 /// Global TUI sink mutex accessor.

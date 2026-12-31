@@ -116,6 +116,8 @@ core-proj-task-up-to-date = Task '{ $name }' is up to date.
 core-proj-task-ignored = Task '{ $name }' command failed (ignored via ignore_error).
 core-proj-task-ignored-err = Task '{ $name }' command failed ({ $err }) (ignored via ignore_error).
 core-proj-task-missing-param = Task '{ $task }' missing required parameter '{ $param }' (position { $pos }).
+core-proj-task-invalid-choice = Task '{ $task }' parameter '{ $param }' got '{ $val }', expected one of: { $choices }.
+core-proj-task-invalid-type = Task '{ $task }' parameter '{ $param }' expects type '{ $kind }', got '{ $val }'.
 core-proj-missing-cmds = Project '{ $name }' must define 'command' or both 'build' and 'run'.
 
 # Language Handlers

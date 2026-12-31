@@ -523,6 +523,7 @@ mod tests {
                 captured_stdout: out.to_string(),
                 elapsed_secs: 0.001,
                 memory_bytes: None,
+                ..Default::default()
             })
         });
         runner.base.set_executor(Arc::new(mock));

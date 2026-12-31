@@ -40,6 +40,12 @@ const VALUE_FLAGS_LONG: &[&str] = &[
     "--runs",
     "--seed",
     "--checker",
+    "--max-output",
+    "--max-output-chars",
+    "--mem-limit",
+    "--cmp",
+    "--locale",
+    "--task",
 ];
 
 /// Short flags taking an explicit following value token.
@@ -320,9 +326,21 @@ pub struct CliArgs {
     #[arg(long = "filter", value_name = "GLOB")]
     pub filter: Option<String>,
 
-    /// Maximum parallel worker jobs for multi-file C/C++ object compilation.
+    /// Maximum parallel worker jobs for multi-file C/C++ object compilation or task DAG waves.
     #[arg(short = 'j', long = "jobs", value_name = "N")]
     pub jobs: Option<usize>,
+
+    /// Explicitly run ready task DAG stages in parallel (default behavior).
+    #[arg(long = "parallel", conflicts_with = "no_parallel")]
+    pub parallel: bool,
+
+    /// Force sequential execution of task DAG stages.
+    #[arg(long = "no-parallel", conflicts_with = "parallel")]
+    pub no_parallel: bool,
+
+    /// Explicitly invoke a named `[tasks.<NAME>]` even if a matching path exists.
+    #[arg(long = "task", value_name = "NAME")]
+    pub task: Option<String>,
 
     /// Compile with debug symbols and launch interactive debugger (`gdb`/`lldb`/`pdb`).
     #[arg(long = "debug")]
@@ -363,6 +381,14 @@ pub struct CliArgs {
     /// Cap captured stdout/stderr bytes in `--json` output (e.g. `64K`, `1M`; `0` = unlimited).
     #[arg(long = "max-output", value_name = "SIZE", value_parser = parse_max_output)]
     pub max_output: Option<u64>,
+
+    /// Cap stdout/stderr/diff/testcase field length in characters (`--json` / `--jsonl` / `--compact`).
+    #[arg(long = "max-output-chars", value_name = "CHARS")]
+    pub max_output_chars: Option<usize>,
+
+    /// Emit token-efficient single-line JSON/JSONL output omitting empty/null fields and passing details.
+    #[arg(long = "compact")]
+    pub compact: bool,
 
     /// Dynamic stdin: `-` for piped stdin, existing file path for file input, or inline text otherwise.
     #[arg(
@@ -410,8 +436,12 @@ pub struct CliArgs {
     pub tui: bool,
 
     /// Emit a single self-contained machine-readable JSON report on stdout.
-    #[arg(long = "json", conflicts_with = "tui")]
+    #[arg(long = "json", conflicts_with_all = ["tui", "jsonl"])]
     pub json: bool,
+
+    /// Stream newline-delimited JSON progress events on stdout, ending with a `summary` event.
+    #[arg(long = "jsonl", conflicts_with_all = ["tui", "json", "mcp", "repl"])]
+    pub jsonl: bool,
 
     /// Print the JSON Schema for `--json` output and exit.
     #[arg(long = "json-schema")]
@@ -647,15 +677,22 @@ impl CliArgs {
             tui: self.tui,
             bench: self.bench,
             warmup: self.warmup.unwrap_or(2),
-            json: self.json,
+            json: self.json || self.jsonl,
+            parallel: if self.no_parallel {
+                Some(false)
+            } else if self.parallel {
+                Some(true)
+            } else {
+                None
+            },
         }
     }
 
-    /// Resolve active [`UiMode`] from `--tui`, `--plain`, `--json`, and stdout TTY detection.
+    /// Resolve active [`UiMode`] from `--tui`, `--plain`, `--json`, `--jsonl`, and stdout TTY detection.
     pub const fn resolve_ui_mode(&self, is_tty: bool) -> UiMode {
         if self.tui {
             UiMode::Tui
-        } else if self.plain || self.json || !is_tty {
+        } else if self.plain || self.json || self.jsonl || !is_tty {
             UiMode::Plain
         } else {
             UiMode::Modern
@@ -911,5 +948,28 @@ mod tests {
         assert_eq!(stress_cli.runs, Some(25));
         assert_eq!(stress_cli.seed, Some(7));
         assert_eq!(stress_cli.checker.as_deref(), Some("chk.py"));
+
+        let dag_cli = parse(&[
+            "--json",
+            "--compact",
+            "--max-output-chars",
+            "250",
+            "--no-parallel",
+            "--task",
+            "verify-app",
+        ]);
+        assert!(dag_cli.json);
+        assert!(dag_cli.compact);
+        assert_eq!(dag_cli.max_output_chars, Some(250));
+        assert_eq!(dag_cli.to_runner_options().parallel, Some(false));
+        assert_eq!(dag_cli.task.as_deref(), Some("verify-app"));
+
+        let jsonl_cli = parse(&["--jsonl", "--compact", "main.c"]);
+        assert!(jsonl_cli.jsonl);
+        assert_eq!(jsonl_cli.resolve_ui_mode(true), UiMode::Plain);
+        assert!(jsonl_cli.to_runner_options().json);
+
+        assert!(CliArgs::parse_from_raw(["run", "--json", "--jsonl"]).is_err());
+        assert!(CliArgs::parse_from_raw(["run", "--parallel", "--no-parallel"]).is_err());
     }
 }

@@ -32,7 +32,7 @@ use run::util::doctor::Doctor;
 use run::util::env::{load_dotenv, PackageMetadata};
 use run::model::error::RunError;
 use run::model::options::UiMode;
-use run::model::report::JsonReport;
+use run::model::report::{JsonReport, JsonlEvent};
 use run::util::i18n::{self, t, tf, FluentValue};
 use run::util::init_config::ConfigInitializer;
 use run::util::output::{set_tui_sink, Colors, Printer, TagColor, UiEvent, Verbosity};
@@ -401,12 +401,37 @@ fn collect_mtimes(paths: &[PathBuf], cwd: &Path) -> HashMap<PathBuf, SystemTime>
     map
 }
 
+/// Return current Unix epoch timestamp in milliseconds for `--jsonl` events.
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Infer default report mode from CLI flags before target dispatch runs.
+fn default_report_mode(cli: &CliArgs) -> &'static str {
+    if cli.stress.is_some() {
+        "stress"
+    } else if cli.test_dir.is_some() {
+        "test"
+    } else if cli.bench.is_some() {
+        "bench"
+    } else if cli.task.is_some() {
+        "task"
+    } else if cli.files.is_empty() && cli.extra_run_args.is_empty() {
+        "project"
+    } else {
+        "run"
+    }
+}
+
 /// Execute a single invocation of the CLI pipeline (config load -> target resolution -> run -> cleanup).
 fn run_once(
     cli: &CliArgs,
     printer: Printer,
     cwd: &Path,
     prebuffered_stdin: Option<&Vec<u8>>,
+    report_mode: &mut &'static str,
 ) -> RunOutcome {
     let config = match Config::load(Some(cwd), None) {
         Ok(cfg) => cfg,
@@ -592,13 +617,24 @@ fn run_once(
         };
     }
 
-    // 1. Check for configured [tasks.<name>] execution when first positional is not an existing path.
-    if !cli.files.is_empty()
+    // 1. Check for explicit `--task <name>` or configured [tasks.<name>] when first positional is not an existing path.
+    let task_dispatch: Option<(String, Vec<String>)> = if let Some(ref explicit_task) = cli.task {
+        let mut t_args: Vec<String> = cli.files.clone();
+        t_args.extend(runner.base.run_args.clone());
+        Some((explicit_task.clone(), t_args))
+    } else if !cli.files.is_empty()
         && !Path::new(&cli.files[0]).exists()
         && TaskRunner::is_task(&cli.files[0], &config)
     {
-        let mut task_args: Vec<String> = cli.files[1..].to_vec();
-        task_args.extend(runner.base.run_args.clone());
+        let mut t_args: Vec<String> = cli.files[1..].to_vec();
+        t_args.extend(runner.base.run_args.clone());
+        Some((cli.files[0].clone(), t_args))
+    } else {
+        None
+    };
+
+    if let Some((task_name, task_args)) = task_dispatch {
+        *report_mode = "task";
 
         let (started_compose, _) = match prepare_sandbox(&mut runner, cli, &[], cwd) {
             Ok(res) => res,
@@ -612,7 +648,7 @@ fn run_once(
             }
         };
 
-        let ok = match TaskRunner::run_task(&cli.files[0], &config, &task_args, &mut runner.base) {
+        let ok = match TaskRunner::run_task(&task_name, &config, &task_args, &mut runner.base) {
             Ok(res) => res,
             Err(err) => {
                 printer.error(&err.to_string());
@@ -623,7 +659,7 @@ fn run_once(
         runner.cleanup();
         return RunOutcome {
             exit_code: i32::from(!ok),
-            watch_files: TaskRunner::collect_watch_files(&cli.files[0], &config, cwd),
+            watch_files: TaskRunner::collect_watch_files(&task_name, &config, cwd),
             captured_stdin,
         };
     }
@@ -751,6 +787,7 @@ fn run_once(
         }
 
         if let Some(proj_info) = ProjectRunner::detect_project(cwd, &config, Some(&printer)) {
+            *report_mode = "project";
             let watch_files = ProjectRunner::get_watch_files(&proj_info.2);
             let (started_compose, _) = match prepare_sandbox(&mut runner, cli, &[], cwd) {
                 Ok(res) => res,
@@ -1088,10 +1125,11 @@ fn real_main() -> i32 {
         };
     }
 
+    let structured_mode = cli.json || cli.jsonl;
     let verbosity = Verbosity::from_cli(cli.quiet, cli.verbose);
     let ui_mode = cli.resolve_ui_mode(Colors::is_stdout_tty());
-    let printer = Printer::init_global_with_ui(verbosity, cli.no_color || cli.json, ui_mode);
-    i18n::warn_if_unsupported(&locale_resolution, printer, cli.json);
+    let printer = Printer::init_global_with_ui(verbosity, cli.no_color || structured_mode, ui_mode);
+    i18n::warn_if_unsupported(&locale_resolution, printer, structured_mode);
 
     let json_rx = if cli.json {
         let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
@@ -1101,60 +1139,112 @@ fn real_main() -> i32 {
         None
     };
 
-    let code = execute_cli(&cli, printer, ui_mode);
+    let jsonl_handle = if cli.jsonl {
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        set_tui_sink(Some(tx));
+        let compact = cli.compact;
+        let max_chars = cli.max_output_chars;
+        Some(thread::spawn(move || {
+            let mut collected = Vec::new();
+            let mut out = io::stdout();
+            for ev in rx {
+                if let Some(jev) = JsonlEvent::from_ui_event(&ev, now_epoch_ms(), compact, max_chars)
+                    && let Ok(line) = serde_json::to_string(&jev)
+                {
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                }
+                collected.push(ev);
+            }
+            collected
+        }))
+    } else {
+        None
+    };
+
+    let (code, mode) = execute_cli(&cli, printer, ui_mode);
+
+    let targets = if let Some(ref task) = cli.task {
+        vec![task.clone()]
+    } else if !cli.files.is_empty() {
+        cli.files.clone()
+    } else {
+        cli.extra_run_args.clone()
+    };
 
     if let Some(rx) = json_rx {
         set_tui_sink(None);
         let events: Vec<UiEvent> = rx.try_iter().collect();
-        let mode = if cli.stress.is_some() {
-            "stress"
-        } else if cli.test_dir.is_some() {
-            "test"
-        } else if cli.bench.is_some() {
-            "bench"
-        } else if cli.files.is_empty() && cli.extra_run_args.is_empty() {
-            "project"
-        } else {
-            "run"
-        };
-        let targets = if !cli.files.is_empty() {
-            cli.files.clone()
-        } else {
-            cli.extra_run_args.clone()
-        };
         let mut report = JsonReport::from_events(mode, targets, code, events);
         if let Some(limit) = cli.max_output
             && limit > 0
         {
             report.apply_max_output(limit as usize);
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).unwrap_or_default()
-        );
+        if let Some(char_limit) = cli.max_output_chars
+            && char_limit > 0
+        {
+            report.apply_max_output_chars(char_limit);
+        }
+        if cli.compact {
+            let compact_chars = cli.max_output_chars.unwrap_or(500);
+            let compact_val = report.to_compact_value(compact_chars);
+            println!("{}", serde_json::to_string(&compact_val).unwrap_or_default());
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        }
+    } else if let Some(handle) = jsonl_handle {
+        set_tui_sink(None);
+        let events = handle.join().unwrap_or_default();
+        let mut report = JsonReport::from_events(mode, targets, code, events);
+        if let Some(limit) = cli.max_output
+            && limit > 0
+        {
+            report.apply_max_output(limit as usize);
+        }
+        if let Some(char_limit) = cli.max_output_chars
+            && char_limit > 0
+        {
+            report.apply_max_output_chars(char_limit);
+        }
+        let summary_val = if cli.compact {
+            report.to_compact_value(cli.max_output_chars.unwrap_or(500))
+        } else {
+            serde_json::to_value(&report).unwrap_or_default()
+        };
+        let summary_ev = JsonlEvent::summary(now_epoch_ms(), summary_val);
+        if let Ok(line) = serde_json::to_string(&summary_ev) {
+            let mut out = io::stdout();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
     }
 
     code
 }
 
-/// Core CLI execution body separated so `--json` can capture and emit a single report on every exit path.
-fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
+/// Core CLI execution body separated so `--json` / `--jsonl` can capture and emit reports on every exit path.
+fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> (i32, &'static str) {
+    let mut mode = default_report_mode(cli);
     let verbosity = printer.verbosity();
 
     if let Some(ref shell) = cli.completion {
         if shell.eq_ignore_ascii_case("auto") {
             println!("{}", CompletionGenerator::get_install_instructions());
-            return 0;
+            return (0, mode);
         }
         let Some(script) = CompletionGenerator::generate(shell) else {
             printer.error(&tf(
                 "cli-unsupported-completion-shell",
                 &[("shell", FluentValue::from(shell.as_str()))],
             ));
-            return 1;
+            return (1, mode);
         };
         println!("{script}");
-        return 0;
+        return (0, mode);
     }
 
     if verbosity >= Verbosity::Verbose {
@@ -1168,7 +1258,7 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
                 "cli-dir-missing",
                 &[("dir", FluentValue::from(dir.as_str()))],
             ));
-            return 1;
+            return (1, mode);
         }
         if let Err(err) = std::env::set_current_dir(target_dir) {
             printer.error(&tf(
@@ -1178,24 +1268,24 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
                     ("err", FluentValue::from(err.to_string())),
                 ],
             ));
-            return 1;
+            return (1, mode);
         }
     }
 
     if let Err(err) = SecurityManager::check_root(cli.unsafe_mode) {
         printer.error(&err.to_string());
-        return 1;
+        return (1, mode);
     }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let _ = load_dotenv(&cwd);
 
     if cli.doctor {
-        return Doctor::diagnose(printer.colors());
+        return (Doctor::diagnose(printer.colors()), mode);
     }
 
     if cli.init {
-        return i32::from(!ConfigInitializer::init_config(&cwd, cli.force));
+        return (i32::from(!ConfigInitializer::init_config(&cwd, cli.force)), mode);
     }
 
     if cli.list {
@@ -1203,17 +1293,17 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
             Ok(cfg) => cfg,
             Err(err) => {
                 printer.error(&err.to_string());
-                return 1;
+                return (1, mode);
             }
         };
-        i18n::apply_config_locale(cli.locale.as_deref(), config.core.locale.as_deref(), printer, cli.json);
-        return TaskRunner::list_tasks(&config, &printer);
+        i18n::apply_config_locale(cli.locale.as_deref(), config.core.locale.as_deref(), printer, cli.json || cli.jsonl);
+        return (TaskRunner::list_tasks(&config, &printer), mode);
     }
 
     if cli.sandbox_stop {
         PersistentSandbox::stop();
         ComposeSandbox::teardown_all();
-        return 0;
+        return (0, mode);
     }
 
     if ui_mode == UiMode::Tui {
@@ -1221,17 +1311,18 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
             Ok(cfg) => cfg,
             Err(err) => {
                 printer.error(&err.to_string());
-                return 1;
+                return (1, mode);
             }
         };
-        i18n::apply_config_locale(cli.locale.as_deref(), config.core.locale.as_deref(), printer, cli.json);
-        return match run::tui::run_tui(cli, config, &cwd) {
+        i18n::apply_config_locale(cli.locale.as_deref(), config.core.locale.as_deref(), printer, cli.json || cli.jsonl);
+        let code = match run::tui::run_tui(cli, config, &cwd) {
             Ok(code) => code,
             Err(err) => {
                 printer.error(&err.to_string());
                 1
             }
         };
+        return (code, mode);
     }
 
     install_sigint_handler();
@@ -1241,18 +1332,18 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
             &format!("run v{}", env!("CARGO_PKG_VERSION")),
             &format!("· {}", cwd.display()),
         );
-        let outcome = run_once(cli, printer, &cwd, None);
+        let outcome = run_once(cli, printer, &cwd, None, &mut mode);
         if run::util::process::is_interrupted() {
-            return 130;
+            return (130, mode);
         }
-        return outcome.exit_code;
+        return (outcome.exit_code, mode);
     }
 
     printer.info(&t("cli-watch-enabled"));
     let _ = io::stdout().flush();
 
     let initial_stdin = read_piped_stdin_once(cli);
-    let mut outcome = run_once(cli, printer, &cwd, initial_stdin.as_ref());
+    let mut outcome = run_once(cli, printer, &cwd, initial_stdin.as_ref(), &mut mode);
 
     let mut tracked_mtimes = collect_mtimes(&outcome.watch_files, &cwd);
 
@@ -1306,13 +1397,13 @@ fn execute_cli(cli: &CliArgs, printer: Printer, ui_mode: UiMode) -> i32 {
             printer.info(&t("cli-watch-restart"));
             let _ = io::stdout().flush();
             let cached = outcome.captured_stdin.as_ref();
-            outcome = run_once(cli, printer, &cwd, cached);
+            outcome = run_once(cli, printer, &cwd, cached, &mut mode);
             tracked_mtimes = collect_mtimes(&outcome.watch_files, &cwd);
         }
     }
 
     printer.info(&t("cli-watch-stopped"));
-    0
+    (0, mode)
 }
 
 /// CLI entrypoint delegating immediately to [`real_main`].

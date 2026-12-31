@@ -53,7 +53,7 @@ pub struct SandboxConfig {
 }
 
 /// Per-OS overrides under `[tasks.<name>.windows]`, `.linux`, or `.macos`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct TaskOsOverride {
     /// Override `command` on this OS.
@@ -68,10 +68,146 @@ pub struct TaskOsOverride {
     pub dir: Option<String>,
     /// Override `cwd` on this OS.
     pub cwd: Option<String>,
+    /// Override `timeout_secs` on this OS.
+    #[serde(alias = "timeout")]
+    pub timeout_secs: Option<f64>,
+}
+
+/// Structured parameter definition under `[tasks.<name>.args.<param>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TaskArgTable {
+    /// Default value used when the argument is omitted.
+    pub default: Option<String>,
+    /// Optional allowlist of accepted values.
+    pub choices: Vec<String>,
+    /// Optional type constraint (`"string"`, `"int"`, `"float"`, `"bool"`).
+    #[serde(rename = "type")]
+    pub arg_type: Option<String>,
+    /// Whether the parameter is required (defaults to `default.is_none()`).
+    pub required: Option<bool>,
+    /// Optional parameter description shown in listings.
+    pub desc: Option<String>,
+}
+
+/// Task argument specification supporting either a shorthand array or an ordered table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskArgsConfig {
+    /// Shorthand positional list (`["env", "profile=debug", "tag?"]`).
+    List(Vec<String>),
+    /// Ordered table (`[tasks.<name>.args.<param>]` or `{ profile = "debug" }`).
+    Table(Vec<(String, TaskArgTable)>),
+}
+
+impl<'de> Deserialize<'de> for TaskArgsConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ArgsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ArgsVisitor {
+            type Value = TaskArgsConfig;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of parameter names or a table of parameter definitions")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    items.push(item);
+                }
+                Ok(TaskArgsConfig::List(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some((key, raw)) = map.next_entry::<String, toml::Value>()? {
+                    let arg = match raw {
+                        toml::Value::String(default_val) => TaskArgTable {
+                            default: Some(default_val),
+                            required: Some(false),
+                            ..TaskArgTable::default()
+                        },
+                        toml::Value::Table(_) => raw.try_into::<TaskArgTable>().map_err(|e| {
+                            serde::de::Error::custom(format!("invalid arg '{key}': {e}"))
+                        })?,
+                        other => {
+                            return Err(serde::de::Error::custom(format!(
+                                "arg '{key}' must be a string default or table, got {}",
+                                other.type_str()
+                            )));
+                        }
+                    };
+                    entries.push((key, arg));
+                }
+                Ok(TaskArgsConfig::Table(entries))
+            }
+        }
+
+        deserializer.deserialize_any(ArgsVisitor)
+    }
+}
+
+/// Normalized task parameter derived from `params` or `args`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTaskParam {
+    /// Parameter name used in `{name}` / `{args.<name>}` / `{vars.<name>}`.
+    pub name: String,
+    /// Optional default value when omitted by the caller.
+    pub default: Option<String>,
+    /// Optional allowlist of valid values.
+    pub choices: Vec<String>,
+    /// Optional type constraint (`"string"`, `"int"`, `"float"`, `"bool"`).
+    pub arg_type: Option<String>,
+    /// Whether callers must supply a value at this position.
+    pub required: bool,
+    /// Optional description text.
+    pub desc: Option<String>,
+}
+
+/// Parse a shorthand parameter token (`"name"`, `"name=default"`, or `"name?"`).
+fn parse_shorthand_param(raw: &str) -> ResolvedTaskParam {
+    let trimmed = raw.trim();
+    if let Some((name, def)) = trimmed.split_once('=') {
+        ResolvedTaskParam {
+            name: name.trim().to_string(),
+            default: Some(def.to_string()),
+            choices: Vec::new(),
+            arg_type: None,
+            required: false,
+            desc: None,
+        }
+    } else if let Some(name) = trimmed.strip_suffix('?') {
+        ResolvedTaskParam {
+            name: name.trim().to_string(),
+            default: Some(String::new()),
+            choices: Vec::new(),
+            arg_type: None,
+            required: false,
+            desc: None,
+        }
+    } else {
+        ResolvedTaskParam {
+            name: trimmed.to_string(),
+            default: None,
+            choices: Vec::new(),
+            arg_type: None,
+            required: true,
+            desc: None,
+        }
+    }
 }
 
 /// Detailed task definition under `[tasks.<name>]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct TaskTable {
     /// Human-readable description shown by `-l` / `--list`.
@@ -82,14 +218,19 @@ pub struct TaskTable {
     pub cmd: Option<String>,
     /// Ordered list of commands executed sequentially (`cmds = [...]`).
     pub cmds: Vec<String>,
-    /// Prerequisite task names executed before this task (`deps = [...]`).
+    /// Prerequisite task names executed before this task (`deps` or `depends_on`).
+    #[serde(alias = "depends_on")]
     pub deps: Vec<String>,
-    /// Glob patterns of source inputs for SHA-256 up-to-date checking.
+    /// Glob patterns of source inputs for SHA-256 up-to-date checking (`sources` or `inputs`).
+    #[serde(alias = "inputs")]
     pub sources: Vec<String>,
-    /// Paths or globs of generated outputs for SHA-256 up-to-date checking.
+    /// Paths or globs of generated outputs for SHA-256 up-to-date checking (`generates` or `outputs`).
+    #[serde(alias = "outputs")]
     pub generates: Vec<String>,
     /// Named parameters mapped positionally from `-- <argv>`.
     pub params: Vec<String>,
+    /// Structured or shorthand task arguments (`args = [...]` or `[tasks.<name>.args.<param>]`).
+    pub args: Option<TaskArgsConfig>,
     /// Task-local variables overriding `[vars]`.
     pub vars: BTreeMap<String, String>,
     /// Task-local environment variables merged into child execution.
@@ -98,6 +239,11 @@ pub struct TaskTable {
     pub dir: Option<String>,
     /// Alias for `dir`.
     pub cwd: Option<String>,
+    /// Optional per-task execution timeout in seconds (`timeout_secs` or `timeout`).
+    #[serde(alias = "timeout")]
+    pub timeout_secs: Option<f64>,
+    /// Optional override enabling (`true`) or disabling (`false`) parallel DAG execution.
+    pub parallel: Option<bool>,
     /// Suppress `[ TASK ]` banner output.
     pub silent: bool,
     /// Continue execution if a task command returns a non-zero exit code.
@@ -177,13 +323,41 @@ impl TaskTable {
             if ov.cwd.is_some() {
                 resolved.cwd = ov.cwd.clone();
             }
+            if ov.timeout_secs.is_some() {
+                resolved.timeout_secs = ov.timeout_secs;
+            }
         }
         resolved
+    }
+
+    /// Return normalized task parameters from `args` (if set) or `params`.
+    pub fn resolved_params(&self) -> Vec<ResolvedTaskParam> {
+        match &self.args {
+            Some(TaskArgsConfig::Table(entries)) => entries
+                .iter()
+                .map(|(name, tbl)| ResolvedTaskParam {
+                    name: name.clone(),
+                    default: tbl.default.clone(),
+                    choices: tbl.choices.clone(),
+                    arg_type: tbl.arg_type.clone(),
+                    required: tbl.required.unwrap_or(tbl.default.is_none()),
+                    desc: tbl.desc.clone(),
+                })
+                .collect(),
+            Some(TaskArgsConfig::List(items)) => {
+                items.iter().map(|s| parse_shorthand_param(s)).collect()
+            }
+            None => self
+                .params
+                .iter()
+                .map(|s| parse_shorthand_param(s))
+                .collect(),
+        }
     }
 }
 
 /// Task entry under `[tasks]` supporting either a command string or a table.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum TaskConfig {
     /// Simple `name = "command"` shortcut.
@@ -305,7 +479,7 @@ pub struct CacheConfig {
 }
 
 /// Loaded and validated `Run.toml` configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
     /// Filesystem path of the loaded `Run.toml`, if one was found.
     pub path: Option<PathBuf>,

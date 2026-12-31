@@ -388,7 +388,10 @@ impl TuiApp {
             }
             UiEvent::CompileResult { .. }
             | UiEvent::RunResult { .. }
-            | UiEvent::StressResult { .. } => {}
+            | UiEvent::StressResult { .. }
+            | UiEvent::TaskStart { .. }
+            | UiEvent::TaskSkip { .. }
+            | UiEvent::TaskDone { .. } => {}
         }
     }
 

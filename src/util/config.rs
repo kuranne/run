@@ -15,8 +15,8 @@ use std::sync::{Mutex, OnceLock};
 
 pub use crate::model::config::{
     CacheConfig, Config, CoreConfig, CustomLanguageConfig, ExcludeConfig, PresetFlags,
-    ProjectConfig, SandboxConfig, TaskConfig, TaskTable, TemplateConfig, TemplateFileEntry,
-    TemplateTable,
+    ProjectConfig, ResolvedTaskParam, SandboxConfig, TaskArgTable, TaskArgsConfig, TaskConfig,
+    TaskTable, TemplateConfig, TemplateFileEntry, TemplateTable,
 };
 use crate::model::error::RunError;
 use crate::model::metadata::PackageMetadata;
@@ -265,13 +265,62 @@ fn validate_toml_table(
         )));
     }
 
-    if let Some(v) = table.get("tasks")
-        && !v.is_table()
-    {
-        return Err(RunError::Config(tf(
-            "err-config-section-must-be-table",
-            &[("section", FluentValue::from("tasks"))],
-        )));
+    if let Some(v) = table.get("tasks") {
+        let Some(tasks_tbl) = v.as_table() else {
+            return Err(RunError::Config(tf(
+                "err-config-section-must-be-table",
+                &[("section", FluentValue::from("tasks"))],
+            )));
+        };
+        for (task_name, task_val) in tasks_tbl {
+            let Some(t_tbl) = task_val.as_table() else {
+                continue;
+            };
+            validate_task_timeout(t_tbl, task_name)?;
+            for os_key in ["windows", "linux", "macos"] {
+                if let Some(os_tbl) = t_tbl.get(os_key).and_then(toml::Value::as_table) {
+                    validate_task_timeout(os_tbl, task_name)?;
+                }
+            }
+            if let Some(par_val) = t_tbl.get("parallel")
+                && !par_val.is_bool()
+            {
+                return Err(RunError::Config(tf(
+                    "err-config-task-parallel-bool",
+                    &[("name", FluentValue::from(task_name.as_str()))],
+                )));
+            }
+            let has_params = t_tbl
+                .get("params")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let has_args = t_tbl.contains_key("args");
+            if has_params && has_args {
+                return Err(RunError::Config(tf(
+                    "err-config-task-params-and-args",
+                    &[("name", FluentValue::from(task_name.as_str()))],
+                )));
+            }
+            if let Some(args_tbl) = t_tbl.get("args").and_then(toml::Value::as_table) {
+                for (param_name, param_val) in args_tbl {
+                    if let Some(p_tbl) = param_val.as_table()
+                        && let Some(kind_val) = p_tbl.get("type")
+                    {
+                        let kind = kind_val.as_str().unwrap_or("");
+                        if !matches!(kind, "string" | "int" | "float" | "bool") {
+                            return Err(RunError::Config(tf(
+                                "err-config-task-arg-invalid-type",
+                                &[
+                                    ("name", FluentValue::from(task_name.as_str())),
+                                    ("param", FluentValue::from(param_name.as_str())),
+                                    ("kind", FluentValue::from(kind)),
+                                ],
+                            )));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if let Some(v) = table.get("projects")
@@ -424,6 +473,34 @@ fn validate_toml_table(
         }
     }
 
+    Ok(())
+}
+
+/// Validate optional `timeout_secs` / `timeout` on a task or OS-override table.
+fn validate_task_timeout(
+    tbl: &toml::map::Map<String, toml::Value>,
+    task_name: &str,
+) -> Result<(), RunError> {
+    for key in ["timeout_secs", "timeout"] {
+        if let Some(val) = tbl.get(key) {
+            let secs = match val {
+                toml::Value::Float(f) => *f,
+                toml::Value::Integer(i) => *i as f64,
+                _ => {
+                    return Err(RunError::Config(tf(
+                        "err-config-task-timeout-invalid",
+                        &[("name", FluentValue::from(task_name))],
+                    )));
+                }
+            };
+            if !secs.is_finite() || secs <= 0.0 {
+                return Err(RunError::Config(tf(
+                    "err-config-task-timeout-invalid",
+                    &[("name", FluentValue::from(task_name))],
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1003,5 +1080,80 @@ type = "compiler"
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_task_aliases_args_timeout_and_validation() {
+        let cfg = Config::from_toml_str(
+            r#"
+[tasks.build]
+depends_on = ["lint"]
+inputs = ["src/**/*.rs"]
+outputs = ["target/release/app"]
+timeout_secs = 30
+parallel = false
+cmd = "cargo build"
+
+[tasks.build.args.profile]
+default = "debug"
+choices = ["debug", "release"]
+type = "string"
+
+[tasks.build.args.jobs]
+default = "4"
+type = "int"
+
+[tasks.build.macos]
+timeout = 60
+
+[tasks.lint]
+cmd = "cargo clippy"
+
+[tasks.short]
+args = ["env", "tag=latest", "note?"]
+cmd = "echo {env} {tag} {note}"
+"#,
+            None,
+            None,
+        )
+        .expect("parse task aliases and args");
+
+        match cfg.get_tasks().get("build").unwrap() {
+            TaskConfig::Detailed(t) => {
+                assert_eq!(t.deps, vec!["lint"]);
+                assert_eq!(t.sources, vec!["src/**/*.rs"]);
+                assert_eq!(t.generates, vec!["target/release/app"]);
+                assert_eq!(t.timeout_secs, Some(30.0));
+                assert_eq!(t.parallel, Some(false));
+                let params = t.resolved_params();
+                assert_eq!(params.len(), 2);
+                assert_eq!(params[0].name, "profile");
+                assert_eq!(params[0].default.as_deref(), Some("debug"));
+                assert_eq!(params[0].choices, vec!["debug", "release"]);
+                assert!(!params[0].required);
+                assert_eq!(params[1].name, "jobs");
+                assert_eq!(params[1].arg_type.as_deref(), Some("int"));
+            }
+            _ => panic!("expected detailed task"),
+        }
+
+        match cfg.get_tasks().get("short").unwrap() {
+            TaskConfig::Detailed(t) => {
+                let params = t.resolved_params();
+                assert_eq!(params.len(), 3);
+                assert!(params[0].required);
+                assert_eq!(params[1].default.as_deref(), Some("latest"));
+                assert!(!params[1].required);
+                assert_eq!(params[2].default.as_deref(), Some(""));
+                assert!(!params[2].required);
+            }
+            _ => panic!("expected detailed task"),
+        }
+
+        // Validation errors.
+        assert!(Config::from_toml_str("[tasks.bad]\ntimeout_secs = -1\ncmd = \"echo\"\n", None, None).is_err());
+        assert!(Config::from_toml_str("[tasks.bad]\nparams = [\"a\"]\nargs = [\"b\"]\ncmd = \"echo\"\n", None, None).is_err());
+        assert!(Config::from_toml_str("[tasks.bad]\ncmd = \"echo\"\n[tasks.bad.args.x]\ntype = \"uuid\"\n", None, None).is_err());
+        assert!(Config::from_toml_str("[tasks.bad]\nparallel = \"yes\"\ncmd = \"echo\"\n", None, None).is_err());
     }
 }
